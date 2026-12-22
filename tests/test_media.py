@@ -16,6 +16,8 @@ from framevoice.core.media import (
     analyze_energy_envelope,
     detect_silences,
     energy_valleys,
+    load_waveform_cache,
+    save_waveform_cache,
     extract_chunk_wav,
     inspect_wav,
     normalize_pauses,
@@ -154,6 +156,8 @@ def test_analyze_energy_envelope_finds_real_soft_dip(work_tmp):
     env = analyze_energy_envelope(wav, tools, frame_ms=20)
     assert env.frame_ms == 20
     assert 190 <= len(env.db) <= 205
+    assert len(env.peak) == len(env.db) == len(env.active)
+    assert max(env.peak) > 0.2 and any(env.active)
     valleys = energy_valleys(env, 0, total_ms)
     assert valleys
     assert any(abs(v.time_ms - 1980) <= 80 for v in valleys)
@@ -171,6 +175,23 @@ def test_energy_valleys_synthetic_levels():
     assert [v.time_ms for v in valleys] == [2510, 5210, 7610]
     assert energy_valleys(None, 0, 10000) == ()
     assert energy_valleys(env, 0, 30) == ()
+
+
+def test_waveform_cache_roundtrip_and_invalidation(work_tmp):
+    media = work_tmp / "clip.mp4"
+    env = EnergyEnvelope(
+        frame_ms=20, db=(-30.0, -12.0, -8.0), peak=(0.2, 0.8, 0.5),
+        active=(True, True, True),
+    )
+    path = save_waveform_cache(work_tmp / "cache", media, env, size=123, mtime_ns=456)
+    assert path.is_file()
+    loaded = load_waveform_cache(work_tmp / "cache", media, size=123, mtime_ns=456)
+    assert loaded is not None
+    assert loaded.frame_ms == 20 and loaded.db == env.db
+    assert loaded.peak == env.peak and loaded.active == env.active
+    # 文件大小或修改时间变化后缓存失效
+    assert load_waveform_cache(work_tmp / "cache", media, size=124, mtime_ns=456) is None
+    assert load_waveform_cache(work_tmp / "cache", media, size=123, mtime_ns=457) is None
 
 
 def test_probe_reports_audio_video_mismatch_and_no_audio(work_tmp):

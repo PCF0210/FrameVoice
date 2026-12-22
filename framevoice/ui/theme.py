@@ -353,6 +353,16 @@ QPlainTextEdit#cueTextEdit {
 QPlainTextEdit#cueTextEdit:focus { border-color: #6C936A; background-color: #0B1512; }
 QPlainTextEdit#cueTextEdit:disabled { color: #5E736A; background-color: #0C1412; }
 QCheckBox { color: #9CB2A7; font-size: 12px; spacing: 6px; }
+QComboBox#playbackSpeed {
+    background-color: #14231E; color: #DCEBE4; border: 1px solid #294038;
+    border-radius: 8px; padding: 4px 6px; font-size: 12px; min-height: 18px;
+}
+QComboBox#playbackSpeed:hover { border-color: #4D7563; background-color: #1B3028; }
+QComboBox#playbackSpeed::drop-down { border: none; width: 16px; }
+QComboBox#playbackSpeed QAbstractItemView {
+    background-color: #13211D; color: #DCEBE4; border: 1px solid #2C493F;
+    selection-background-color: #2E6B58; selection-color: #F4FFF9; outline: none;
+}
 QSplitter::handle { background-color: #172A24; width: 4px; border-radius: 2px; }
 QLabel#toast {
     background-color: #1A2B25; color: #E7F6EE; border: 1px solid #355348;

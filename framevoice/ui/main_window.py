@@ -9,7 +9,7 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QPointF, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtCore import QPoint, QPointF, QRect, QSize, Qt, QThread, QTimer, QUrl, Signal
 from PySide6.QtGui import (
     QColor,
     QCloseEvent,
@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -41,6 +42,7 @@ from PySide6.QtWidgets import (
 from .. import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN
 from ..common import constants
 from ..common.config import SettingsStore
+from ..common.recent_projects import RecentProject, RecentProjectStore
 from ..common.security import redact_text
 from ..core.asr import get_default_endpoint
 from ..core.checkpoints import CheckpointError, CheckpointRepository, open_checkpoints
@@ -206,9 +208,11 @@ class MainWindow(QMainWindow):
         repository: CheckpointRepository | None = None,
         tools: MediaTools | None = None,
         work_root: str | os.PathLike | None = None,
+        recent_store: RecentProjectStore | None = None,
     ):
         super().__init__()
         self.store = store or SettingsStore()
+        self.recent_store = recent_store or RecentProjectStore(self.store.path.parent / "recent_projects.json")
         self._work_root = str(work_root) if work_root is not None else None
         self._processing = False
         self._stopping = False
@@ -313,6 +317,12 @@ class MainWindow(QMainWindow):
         self.api_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.api_pill.clicked.connect(self._open_settings)
         header.addWidget(self.api_pill, 0, Qt.AlignmentFlag.AlignVCenter)
+        self.recent_button = QPushButton("最近项目")
+        self.recent_button.setProperty("class", "headerGhost")
+        self.recent_button.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.recent_button.setToolTip("重新打开最近编辑或生成的字幕项目")
+        self.recent_button.clicked.connect(self._show_recent_menu)
+        header.addWidget(self.recent_button)
         self.guide_button = QPushButton("使用指南")
         self.guide_button.setProperty("class", "headerGhost")
         self.guide_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -598,6 +608,68 @@ class MainWindow(QMainWindow):
 
     def _open_guide(self) -> None:
         GuideDialog(self).exec()
+
+    def _record_recent(self, task: UiTask, srt_path: Path, count: int, *, mode: str) -> None:
+        txt = srt_path.with_suffix(".txt")
+        try:
+            self.recent_store.add(
+                name=task.name, media_path=task.path, srt_path=str(srt_path),
+                txt_path=str(txt) if txt.is_file() else "", cue_count=count, mode=mode,
+            )
+        except OSError:
+            pass
+
+    def _show_recent_menu(self) -> None:
+        menu = QMenu(self)
+        projects = self.recent_store.list()
+        alive: list[RecentProject] = []
+        for project in projects:
+            if Path(project.srt_path).is_file():
+                alive.append(project)
+            else:
+                self.recent_store.remove(project.srt_path)
+        if not alive:
+            empty = menu.addAction("暂无最近项目")
+            empty.setEnabled(False)
+        else:
+            for project in alive:
+                tag = "手动" if project.mode == "manual" else "识别"
+                action = menu.addAction(f"[{tag}] {project.name} · {project.cue_count} 条字幕")
+                action.setToolTip(f"{project.srt_path}\n更新时间：{project.updated_at}")
+                action.triggered.connect(lambda checked=False, p=project: self._open_recent_project(p))
+        menu.exec(self.recent_button.mapToGlobal(QPoint(0, self.recent_button.height())))
+
+    def _open_recent_project(self, project: RecentProject) -> None:
+        srt = Path(project.srt_path)
+        if not srt.is_file():
+            self.recent_store.remove(project.srt_path)
+            self._show_toast("该项目对应的字幕文件已不存在")
+            return
+        existing = next(
+            (t for t in self.tasks if t.outcome is not None and t.outcome.srt_path == str(srt)),
+            None,
+        )
+        if existing is not None:
+            self._open_subtitle_editor(existing)
+            return
+        media = Path(project.media_path)
+        ext = media.suffix.lower()
+        txt = Path(project.txt_path) if project.txt_path and Path(project.txt_path).is_file() else None
+        outcome = PipelineOutcome(
+            job_id=f"recent-{uuid.uuid4().hex[:8]}", status="done",
+            srt_path=str(srt), txt_path=str(txt) if txt is not None else None,
+            cue_count=project.cue_count, audio_duration_ms=0,
+        )
+        task = UiTask(
+            task_id=f"recent-{uuid.uuid4().hex}", job_id=None,
+            name=project.name or media.name, path=str(media),
+            is_video=ext in constants.SUPPORTED_VIDEO_EXTENSIONS,
+            state="done", progress=1.0, cue_count=project.cue_count, outcome=outcome,
+        )
+        self.tasks.append(task)
+        self._attach_card(task)
+        self._refresh_queue_ui()
+        self._open_subtitle_editor(task)
 
     # ------------------------------------------------------------- files/tasks
     def _show_toast(self, message: str, ms: int = 2800) -> None:
@@ -1201,6 +1273,7 @@ class MainWindow(QMainWindow):
             task.cue_count = count
             if task.outcome is not None:
                 task.outcome = replace(task.outcome, cue_count=count)
+            self._record_recent(task, path, count, mode="recognition")
             self._new_task_card_state(task)
             self._refresh_queue_ui()
             self._show_toast(f"字幕已保存，共 {count} 条")
@@ -1259,6 +1332,7 @@ class MainWindow(QMainWindow):
             cue_count=count, chunk_count=0, total_chunks=0,
             audio_duration_ms=task.duration_ms or 0, completed_chunks=0,
         )
+        self._record_recent(task, srt_path, count, mode="manual")
         self._new_task_card_state(task)
         self._refresh_queue_ui()
         self._show_toast(f"手动字幕已保存，共 {count} 条")

@@ -340,6 +340,9 @@ def test_ui_manual_subtitle_entry_needs_no_api_key(work_tmp, qapp, monkeypatch):
         assert card.status_label.property("tone") == "success"
         assert card.btn_primary.text() == "编辑字幕"
         assert store.get_api_key() == (None, "none")
+        recent = window.recent_store.list()
+        assert recent and recent[0].srt_path == str(expected_srt)
+        assert recent[0].mode == "manual" and recent[0].cue_count == 2
     finally:
         window.close()
         window.deleteLater()

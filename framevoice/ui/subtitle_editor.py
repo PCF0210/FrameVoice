@@ -7,11 +7,12 @@ import math
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFileDialog,
     QFormLayout,
@@ -47,6 +48,7 @@ from ..common.config import get_data_dir
 from ..common.security import redact_text
 from ..core.subtitle_edit import (
     SubtitleEditError,
+    auto_fix_subtitles,
     check_subtitle_quality,
     delete_editor_draft,
     draft_file_path,
@@ -64,7 +66,13 @@ from ..core.subtitle_edit import (
     split_cue_at_text,
 )
 from ..core.subtitles import Cue, format_srt_time
-from ..core.media import analyze_energy_envelope
+from ..core.media import (
+    EnergyEnvelope,
+    analyze_energy_envelope,
+    energy_envelope_from_pcm,
+    load_waveform_cache,
+    save_waveform_cache,
+)
 from .dialogs import ask_confirm, show_warning
 
 
@@ -87,6 +95,65 @@ class CueTextEdit(QPlainTextEdit):
                 event.accept()
             return
         super().keyPressEvent(event)
+
+
+class WaveformWorker(QObject):
+    """用 QProcess 异步运行 FFmpeg 解码 PCM，再由主线程快速计算峰值波形。"""
+
+    loaded = Signal(object)
+
+    def __init__(self, media_path: Path, tools=None, parent: QObject | None = None):
+        super().__init__(parent)
+        self.media_path = media_path
+        self.tools = tools
+        self._done = False
+        self.process = QProcess(self)
+        self.process.finished.connect(self._on_finished)
+        self.process.errorOccurred.connect(self._on_error)
+
+    def start(self) -> None:
+        try:
+            tools = self.tools
+            if tools is None:
+                from ..core.media import resolve_tools
+                tools = resolve_tools()
+            args = [
+                "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error", "-i", str(self.media_path),
+                "-vn", "-map", "0:a:0", "-ac", "1", "-ar", "8000", "-f", "s16le", "-",
+            ]
+            self.process.start(str(tools.ffmpeg), args)
+        except Exception:
+            self._emit(None)
+
+    def _emit(self, envelope) -> None:
+        if self._done:
+            return
+        self._done = True
+        self.loaded.emit(envelope)
+
+    def _on_finished(self, exit_code: int, _status) -> None:
+        if exit_code != 0:
+            self._emit(None)
+            return
+        try:
+            raw = bytes(self.process.readAllStandardOutput())
+            envelope = energy_envelope_from_pcm(raw, sample_rate=8000, frame_ms=20)
+        except Exception:
+            envelope = None
+        self._emit(envelope)
+
+    def _on_error(self, _error) -> None:
+        if self.process.state() == QProcess.ProcessState.NotRunning:
+            self._emit(None)
+
+    def cancel(self) -> None:
+        self._done = True
+        try:
+            if self.process.state() != QProcess.ProcessState.NotRunning:
+                self.process.kill()
+                self.process.waitForFinished(1000)
+        except Exception:
+            pass
 
 
 class SubtitleTimelineWidget(QWidget):
@@ -115,6 +182,8 @@ class SubtitleTimelineWidget(QWidget):
         self._drag_edge = ""
         self._drag_time = 0
         self._wave_amp: tuple[float, ...] = ()
+        self._wave_rms: tuple[float, ...] = ()
+        self._wave_active: tuple[bool, ...] = ()
         self._wave_frame_ms = 20
         self._wave_loading = False
         self._zoom = 1.0
@@ -148,6 +217,8 @@ class SubtitleTimelineWidget(QWidget):
         self._wave_loading = False
         if envelope is None or getattr(envelope, "frame_ms", 0) <= 0 or not getattr(envelope, "db", ()):
             self._wave_amp = ()
+            self._wave_rms = ()
+            self._wave_active = ()
             self.update()
             return
         levels = envelope.db
@@ -155,7 +226,17 @@ class SubtitleTimelineWidget(QWidget):
         floor = peak - 48.0
         span = max(1.0, peak - floor)
         self._wave_frame_ms = int(envelope.frame_ms)
-        self._wave_amp = tuple(max(0.0, min(1.0, (v - floor) / span)) for v in levels)
+        rms = tuple(max(0.0, min(1.0, (v - floor) / span)) for v in levels)
+        raw_peak = tuple(getattr(envelope, "peak", ()) or ())
+        if len(raw_peak) == len(levels):
+            peak_max = max(raw_peak) if raw_peak else 0.0
+            scale = peak_max if peak_max > 1e-9 else 1.0
+            self._wave_amp = tuple(max(0.0, min(1.0, p / scale)) for p in raw_peak)
+        else:
+            self._wave_amp = rms
+        self._wave_rms = rms
+        raw_active = tuple(getattr(envelope, "active", ()) or ())
+        self._wave_active = raw_active if len(raw_active) == len(levels) else tuple(v >= peak - 38.0 for v in levels)
         self.update()
 
     def set_position(self, position_ms: int) -> None:
@@ -293,7 +374,6 @@ class SubtitleTimelineWidget(QWidget):
         p.drawLine(int(left), int(center), int(right), int(center))
         # 音频波形：每像素列取覆盖帧的最大幅度
         if self._wave_amp:
-            p.setPen(QPen(QColor("#30836B"), 1))
             n = len(self._wave_amp)
             frame_ms = max(1, self._wave_frame_ms)
             total_wave_ms = n * frame_ms
@@ -307,9 +387,18 @@ class SubtitleTimelineWidget(QWidget):
                 f0 = max(0, int(ms // frame_ms))
                 f1 = max(f0 + 1, int(((ms + ms_per_px) // frame_ms)) + 1)
                 amp = max(self._wave_amp[f0 : min(n, f1)], default=0.0)
-                if amp > 0.012:
-                    h = max(1.0, amp * half)
-                    p.drawLine(px, int(round(center - h)), px, int(round(center + h)))
+                active = any(self._wave_active[f0 : min(n, f1)])
+                if active:
+                    p.fillRect(px, int(center - half), 1, int(half * 2), QColor("#0F2A23"))
+                if amp > 0.008:
+                    peak_h = max(1.0, amp * half)
+                    p.setPen(QPen(QColor("#3A9278"), 1))
+                    p.drawLine(px, int(round(center - peak_h)), px, int(round(center + peak_h)))
+                    rms_amp = max(self._wave_rms[f0 : min(n, f1)], default=0.0) if self._wave_rms else amp
+                    rms_h = max(0.0, min(amp, rms_amp) * half)
+                    if rms_h > 0.5:
+                        p.setPen(QPen(QColor("#8CE9CB"), 1))
+                        p.drawLine(px, int(round(center - rms_h)), px, int(round(center + rms_h)))
         elif self._wave_loading:
             p.setPen(QColor("#547268"))
             p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, "正在分析音频波形…")
@@ -591,7 +680,11 @@ class SubtitleEditorDialog(QDialog):
         self._player = None
         self._audio = None
         self._video_widget = None
+        self._loop_index = -1
+        self._auto_pause_end = 0
         self._wave_worker: WaveformWorker | None = None
+        self._wave_cache_dir = self.draft_dir.parent / "waveform_cache"
+        self._wave_signature: tuple[int, int] | None = None
         self.was_saved = False
         self.saved_count = len(self.cues)
 
@@ -639,7 +732,9 @@ class SubtitleEditorDialog(QDialog):
         self.btn_find = QPushButton("查找替换")
         self.btn_import = QPushButton("导入字幕…")
         self.btn_import.setToolTip("导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销")
-        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge, self.btn_undo, self.btn_redo, self.btn_find, self.btn_import):
+        self.btn_fix = QPushButton("一键修复")
+        self.btn_fix.setToolTip("自动修复空字幕、行首标点、超宽换行、时间重叠、过短/过长与阅读速度问题（可撤销）")
+        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge, self.btn_undo, self.btn_redo, self.btn_find, self.btn_import, self.btn_fix):
             btn.setProperty("class", "editorTool")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             toolbar.addWidget(btn)
@@ -679,6 +774,7 @@ class SubtitleEditorDialog(QDialog):
         self.btn_redo.clicked.connect(self._redo)
         self.btn_find.clicked.connect(self._open_find_replace)
         self.btn_import.clicked.connect(self._import_subtitle_file)
+        self.btn_fix.clicked.connect(self._auto_fix)
         self.btn_batch_left.clicked.connect(lambda: self._batch_shift(-50))
         self.btn_batch_right.clicked.connect(lambda: self._batch_shift(50))
         self.btn_extend.clicked.connect(lambda: self._batch_resize(50))
@@ -832,6 +928,53 @@ class SubtitleEditorDialog(QDialog):
         control_row.addWidget(self.time_slider, 1)
         lay.addLayout(control_row)
 
+        assist_row = QHBoxLayout()
+        assist_row.setSpacing(5)
+        self.btn_prev_cue = QPushButton("◀ 上一条")
+        self.btn_next_cue = QPushButton("下一条 ▶")
+        self.btn_frame_back = QPushButton("◀ 帧")
+        self.btn_frame_forward = QPushButton("帧 ▶")
+        self.btn_prev_cue.setToolTip("跳到上一条字幕开头")
+        self.btn_next_cue.setToolTip("跳到下一条字幕开头")
+        self.btn_frame_back.setToolTip("后退约 1 帧（33 ms）")
+        self.btn_frame_forward.setToolTip("前进约 1 帧（33 ms）")
+        for btn in (self.btn_prev_cue, self.btn_next_cue, self.btn_frame_back, self.btn_frame_forward):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            assist_row.addWidget(btn)
+        self.speed_combo = QComboBox()
+        self.speed_combo.setObjectName("playbackSpeed")
+        self.speed_combo.addItems(["0.5×", "0.75×", "1×", "1.25×", "1.5×", "2×"])
+        self.speed_combo.setCurrentText("1×")
+        self.speed_combo.setToolTip("播放速度")
+        self.speed_combo.setFixedWidth(68)
+        assist_row.addWidget(self.speed_combo)
+        self.loop_check = QCheckBox("循环本条")
+        self.loop_check.setToolTip("循环播放当前选中的字幕时间段")
+        assist_row.addWidget(self.loop_check)
+        self.auto_pause_check = QCheckBox("播完本条暂停")
+        self.auto_pause_check.setToolTip("播放到当前选中字幕的结束时间时自动暂停")
+        assist_row.addWidget(self.auto_pause_check)
+        vol_label = QLabel("音量")
+        vol_label.setObjectName("editorHint")
+        assist_row.addWidget(vol_label)
+        self.volume_slider = QSlider(Qt.Orientation.Horizontal)
+        self.volume_slider.setObjectName("zoomSlider")
+        self.volume_slider.setRange(0, 100)
+        self.volume_slider.setValue(85)
+        self.volume_slider.setFixedWidth(62)
+        assist_row.addWidget(self.volume_slider)
+        assist_row.addStretch(1)
+        lay.addLayout(assist_row)
+        self.btn_prev_cue.clicked.connect(lambda: self._goto_adjacent_cue(-1))
+        self.btn_next_cue.clicked.connect(lambda: self._goto_adjacent_cue(1))
+        self.btn_frame_back.clicked.connect(lambda: self._step_frame(-1))
+        self.btn_frame_forward.clicked.connect(lambda: self._step_frame(1))
+        self.speed_combo.currentTextChanged.connect(self._on_speed_changed)
+        self.loop_check.toggled.connect(self._on_loop_toggled)
+        self.auto_pause_check.toggled.connect(self._on_auto_pause_toggled)
+        self.volume_slider.valueChanged.connect(self._on_volume_changed)
+
         hint = QLabel("点击字幕跳转预览 · 下方全宽时间轴显示音频波形，可拖动字幕边界 · Ctrl+Space 播放/暂停")
         hint.setObjectName("editorHint")
         hint.setWordWrap(True)
@@ -944,16 +1087,45 @@ class SubtitleEditorDialog(QDialog):
         if not enable_media or self.media_path is None or not self.media_path.is_file():
             self.timeline.set_waveform(None)
             return
-        self.timeline.set_waveform_loading(True)
-        envelope = None
         try:
-            envelope = analyze_energy_envelope(self.media_path, self._media_tools, timeout=300.0)
-        except Exception:
-            envelope = None
+            stat = self.media_path.stat()
+            self._wave_signature = (int(stat.st_size), int(stat.st_mtime_ns))
+            cached = load_waveform_cache(
+                self._wave_cache_dir, self.media_path,
+                size=self._wave_signature[0], mtime_ns=self._wave_signature[1],
+            )
+            if cached is not None:
+                self.timeline.set_waveform(cached)
+                return
+        except OSError:
+            self._wave_signature = None
+        self.timeline.set_waveform_loading(True)
+        worker = WaveformWorker(self.media_path, self._media_tools, self)
+        worker.loaded.connect(self._on_waveform_loaded, Qt.ConnectionType.QueuedConnection)
+        self._wave_worker = worker
+        worker.start()
+
+    def _on_waveform_loaded(self, envelope) -> None:
+        worker = self._wave_worker
+        self._wave_worker = None
+        if worker is not None:
+            worker.deleteLater()
+        if envelope is not None and self.media_path is not None and self._wave_signature is not None:
+            try:
+                save_waveform_cache(
+                    self._wave_cache_dir, self.media_path, envelope,
+                    size=self._wave_signature[0], mtime_ns=self._wave_signature[1],
+                )
+            except OSError:
+                pass
         self.timeline.set_waveform(envelope)
 
     def _stop_waveform_loader(self) -> None:
+        worker = self._wave_worker
         self._wave_worker = None
+        if worker is not None:
+            worker.cancel()
+            worker.deleteLater()
 
     def _setup_autosave(self) -> None:
         timer = QTimer(self)
@@ -1342,9 +1514,15 @@ class SubtitleEditorDialog(QDialog):
         if self._player is None:
             self._set_status("当前为无媒体预览模式，仅支持编辑与时间轴定位", tone="muted")
             return
+        self._on_speed_changed(self.speed_combo.currentText())
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
             self._player.pause()
             return
+        if self.auto_pause_check.isChecked():
+            row = self._selected_index()
+            self._auto_pause_end = self.cues[row].end_ms if 0 <= row < len(self.cues) else 0
+        else:
+            self._auto_pause_end = 0
         duration = self._player.duration()
         if duration > 0 and self._player.position() >= duration - 30:
             self._player.setPosition(0)
@@ -1357,8 +1535,78 @@ class SubtitleEditorDialog(QDialog):
             self.btn_play.setText("▶ 播放")
 
     def _on_player_position(self, position: int) -> None:
-        self._position_ms = max(0, int(position))
+        self._handle_playback_position(position)
+
+    def _handle_playback_position(self, position: int) -> None:
+        pos = max(0, int(position))
+        if self.loop_check.isChecked() and 0 <= self._loop_index < len(self.cues):
+            cue = self.cues[self._loop_index]
+            if pos >= cue.end_ms:
+                self._seek_to(cue.start_ms)
+                if self._player is not None:
+                    self._player.setPosition(cue.start_ms)
+                    self._player.play()
+                return
+        if self.auto_pause_check.isChecked() and self._auto_pause_end > 0 and pos >= self._auto_pause_end:
+            end = self._auto_pause_end
+            self._auto_pause_end = 0
+            if self._player is not None:
+                self._player.pause()
+            self._seek_to(end)
+            return
+        self._position_ms = pos
         self._apply_position_ui()
+
+    def _goto_adjacent_cue(self, direction: int) -> None:
+        if not self.cues:
+            return
+        pos = self._position_ms
+        starts = [c.start_ms for c in self.cues]
+        if direction < 0:
+            targets = [s for s in starts if s < pos - 20]
+            target = targets[-1] if targets else starts[0]
+        else:
+            targets = [s for s in starts if s > pos + 20]
+            target = targets[0] if targets else starts[-1]
+        self._seek_to(target)
+
+    def _step_frame(self, direction: int) -> None:
+        self._seek_to(self._position_ms + int(direction) * 33)
+
+    def _on_speed_changed(self, text: str) -> None:
+        try:
+            rate = float(str(text).replace("×", "").strip())
+        except ValueError:
+            rate = 1.0
+        if self._player is not None:
+            self._player.setPlaybackRate(rate)
+
+    def _on_volume_changed(self, value: int) -> None:
+        if self._audio is not None:
+            self._audio.setVolume(max(0.0, min(1.0, value / 100.0)))
+
+    def _on_loop_toggled(self, checked: bool) -> None:
+        if not checked:
+            self._loop_index = -1
+            return
+        row = self._selected_index()
+        if row < 0 and 0 <= self._active_index < len(self.cues):
+            row = self._active_index
+        if row < 0 and self.cues:
+            row = 0
+        if row < 0:
+            self.loop_check.setChecked(False)
+            return
+        self._loop_index = row
+        self._seek_to(self.cues[row].start_ms)
+        self._set_status(f"循环播放第 {row + 1} 条字幕", tone="muted")
+
+    def _on_auto_pause_toggled(self, checked: bool) -> None:
+        if checked:
+            row = self._selected_index()
+            self._auto_pause_end = self.cues[row].end_ms if 0 <= row < len(self.cues) else 0
+        else:
+            self._auto_pause_end = 0
 
     def _on_player_duration(self, duration: int) -> None:
         if duration > 0:
@@ -1468,6 +1716,24 @@ class SubtitleEditorDialog(QDialog):
         self._update_dirty_state()
 
     # ------------------------------------------------------------- actions
+    def _auto_fix(self) -> None:
+        rows = self._selected_rows()
+        duration = self._video_duration_ms if self._video_duration_ms > 0 else None
+        fixed, actions = auto_fix_subtitles(
+            self.cues, max_line_chars=self.max_line_chars, duration_ms=duration,
+        )
+        if not actions or fixed == self.cues:
+            self._set_status("质量检查没有发现可自动修复的问题", tone="muted")
+            return
+        self._record_undo()
+        self.cues = fixed
+        self._update_dirty_state()
+        valid = [r for r in rows if r < len(self.cues)]
+        if not valid and self.cues:
+            valid = [0]
+        self._refresh_table(selected=valid)
+        self._set_status("已自动修复：" + "；".join(actions) + "（Ctrl+Z 可撤销）", tone="warn")
+
     def _add_cue(self) -> None:
         try:
             new_cues, idx = insert_cue_at(self.cues, self._position_ms, self._timeline_duration() if self._video_duration_ms > 0 else 0)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import math
 import os
 import re
@@ -101,6 +102,8 @@ class EnergyEnvelope:
 
     frame_ms: int
     db: tuple[float, ...]
+    peak: tuple[float, ...] = ()
+    active: tuple[bool, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -433,6 +436,13 @@ def analyze_energy_envelope(
     code, stdout, stderr = int(proc.returncode), proc.stdout or b"", proc.stderr or b""
     if code != 0:
         raise MediaError("音频能量分析失败：" + _last_meaningful_line(_decode(stderr)))
+    return energy_envelope_from_pcm(stdout, sample_rate=sample_rate, frame_ms=frame_ms)
+
+
+def energy_envelope_from_pcm(
+    stdout: bytes, *, sample_rate: int = 8000, frame_ms: int = 20
+) -> EnergyEnvelope:
+    """从 16-bit 单声道 PCM 计算 RMS dB、真实峰值幅度和语音活动标记。"""
     usable = len(stdout) // 2 * 2
     if usable <= 0:
         raise MediaError("音频能量分析没有得到采样数据")
@@ -442,6 +452,7 @@ def analyze_energy_envelope(
         samples.byteswap()
     frame_samples = max(1, int(sample_rate * frame_ms / 1000))
     levels: list[float] = []
+    peaks: list[float] = []
     total = len(samples)
     for offset in range(0, total, frame_samples):
         frame = samples[offset : offset + frame_samples]
@@ -449,7 +460,64 @@ def analyze_energy_envelope(
             break
         rms = math.sqrt(math.fsum(float(v) * v for v in frame) / len(frame))
         levels.append(20.0 * math.log10(max(rms, 1.0) / 32768.0))
-    return EnergyEnvelope(frame_ms=int(frame_ms), db=tuple(levels))
+        peaks.append(min(1.0, max(abs(int(v)) for v in frame) / 32768.0))
+    peak_db = max(levels) if levels else -120.0
+    threshold = max(-60.0, peak_db - 38.0)
+    active = tuple(level >= threshold for level in levels)
+    return EnergyEnvelope(
+        frame_ms=int(frame_ms), db=tuple(levels), peak=tuple(peaks), active=active
+    )
+
+
+def waveform_cache_file(
+    cache_dir: str | os.PathLike, media_path: str | os.PathLike, *, size: int, mtime_ns: int
+) -> Path:
+    key = f"{os.path.normcase(os.path.abspath(str(media_path)))}|{int(size)}|{int(mtime_ns)}"
+    digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:32]
+    return Path(cache_dir) / f"waveform-{digest}.json"
+
+
+def load_waveform_cache(
+    cache_dir: str | os.PathLike, media_path: str | os.PathLike, *, size: int, mtime_ns: int
+) -> EnergyEnvelope | None:
+    path = waveform_cache_file(cache_dir, media_path, size=size, mtime_ns=mtime_ns)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        frame_ms = int(data["frame_ms"])
+        db = tuple(float(v) for v in data["db"])
+        peak = tuple(float(v) for v in data.get("peak", []))
+        active = tuple(bool(v) for v in data.get("active", []))
+        if frame_ms <= 0 or not db or len(peak) != len(db) or len(active) != len(db):
+            return None
+        return EnergyEnvelope(frame_ms=frame_ms, db=db, peak=peak, active=active)
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def save_waveform_cache(
+    cache_dir: str | os.PathLike,
+    media_path: str | os.PathLike,
+    envelope: EnergyEnvelope,
+    *,
+    size: int,
+    mtime_ns: int,
+) -> Path:
+    cache_dir = Path(cache_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = waveform_cache_file(cache_dir, media_path, size=size, mtime_ns=mtime_ns)
+    payload = {
+        "version": 1,
+        "frame_ms": int(envelope.frame_ms),
+        "db": [round(v, 2) for v in envelope.db],
+        "peak": [round(v, 4) for v in envelope.peak],
+        "active": list(envelope.active),
+    }
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    os.replace(tmp, path)
+    return path
 
 
 def energy_valleys(

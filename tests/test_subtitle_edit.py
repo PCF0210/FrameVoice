@@ -4,6 +4,7 @@ import pytest
 
 from framevoice.core.subtitle_edit import (
     SubtitleEditError,
+    auto_fix_subtitles,
     check_subtitle_quality,
     delete_editor_draft,
     draft_file_path,
@@ -229,3 +230,24 @@ def test_editor_draft_roundtrip_isolation_and_corruption(work_tmp):
     assert load_editor_draft(drafts, srt_a) is None
     delete_editor_draft(drafts, srt_a)
     assert not path.exists()
+
+
+def test_auto_fix_subtitles_repairs_common_quality_issues():
+    cues = [
+        Cue(0, 500, "，短句"),
+        Cue(450, 2000, "正常字幕内容"),
+        Cue(2100, 2150, "   "),
+        Cue(2500, 12000, "这是一个非常非常长的句子用来测试超长字幕自动拆分功能是否正常工作并且应该被拆开"),
+        Cue(12200, 12300, "一二三四五六七八九十一二三四五六七八九"),
+    ]
+    fixed, actions = auto_fix_subtitles(cues, max_line_chars=16, duration_ms=20000)
+    assert actions
+    validate_cues(fixed)
+    assert fixed and all(c.text.strip() for c in fixed)
+    assert all(not c.text.strip().startswith("，") for c in fixed)
+    assert all(c.end_ms - c.start_ms <= 7000 for c in fixed)
+    assert len(fixed) > len([c for c in cues if c.text.strip()])
+    # 对已经正常的字幕不应产生无意义改动
+    good = [Cue(0, 2000, "正常字幕。")]
+    same, no_actions = auto_fix_subtitles(good)
+    assert same == good and no_actions == []

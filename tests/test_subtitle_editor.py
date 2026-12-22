@@ -521,3 +521,83 @@ def test_editor_manual_new_file_save_and_import_srt(work_tmp, editor_qapp, monke
         dialog.close()
         dialog.deleteLater()
         QTest.qWait(20)
+
+
+def test_editor_playback_assist_controls(work_tmp, editor_qapp):
+    cues = [Cue(0, 1000, "第一条"), Cue(2000, 3000, "第二条"), Cue(4000, 5000, "第三条")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=6000)
+    try:
+        assert dialog.speed_combo.currentText() == "1×"
+        dialog.speed_combo.setCurrentText("1.5×")
+        assert dialog.speed_combo.currentText() == "1.5×"
+        dialog._seek_to(1000)
+        dialog._step_frame(1)
+        assert dialog._position_ms == 1033
+        dialog._step_frame(-1)
+        assert dialog._position_ms == 1000
+        dialog._goto_adjacent_cue(1)
+        assert dialog._position_ms == 2000
+        dialog._goto_adjacent_cue(-1)
+        assert dialog._position_ms == 0
+
+        # 自动在选中字幕末尾暂停
+        dialog._select_row(1)
+        dialog._seek_to(2000)
+        dialog.auto_pause_check.setChecked(True)
+        assert dialog._auto_pause_end == 3000
+        dialog._handle_playback_position(2500)
+        assert dialog._position_ms == 2500
+        dialog._handle_playback_position(3100)
+        assert dialog._position_ms == 3000
+        assert dialog._auto_pause_end == 0
+
+        # 循环当前选中字幕
+        dialog.auto_pause_check.setChecked(False)
+        dialog._select_row(0)
+        dialog.loop_check.setChecked(True)
+        assert dialog._loop_index == 0 and dialog._position_ms == 0
+        dialog._handle_playback_position(1200)
+        assert dialog._position_ms == 0
+        dialog._handle_playback_position(600)
+        assert dialog._position_ms == 600
+        dialog.loop_check.setChecked(False)
+        assert dialog._loop_index == -1
+        dialog.volume_slider.setValue(40)
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_one_click_quality_fix_button(work_tmp, editor_qapp):
+    cues = [
+        Cue(0, 500, "，短句"),
+        Cue(450, 2000, "正常字幕内容"),
+        Cue(2100, 2200, "   "),
+    ]
+    initial = [Cue(0, 500, "初始"), Cue(600, 2000, "初始二"), Cue(2100, 2200, "初始三")]
+    dialog, _srt, _txt = make_editor(work_tmp, initial, duration_ms=6000)
+    try:
+        dialog.cues = list(cues)
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog._refresh_table(selected=0)
+        assert dialog.quality_label.property("tone") in {"warn", "danger"}
+        assert dialog.btn_fix.isEnabled()
+        dialog.btn_fix.click()
+        QTest.qWait(20)
+        assert "已自动修复" in dialog.status_label.text()
+        assert dialog._dirty and dialog._undo_stack
+        assert all(c.text.strip() for c in dialog.cues)
+        assert all(not c.text.startswith("，") for c in dialog.cues)
+        # 全部修复后撤销恢复原始内容
+        dialog._undo()
+        assert dialog.cues == cues
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)

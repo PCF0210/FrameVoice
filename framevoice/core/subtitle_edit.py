@@ -7,12 +7,13 @@ import re
 import uuid
 import hashlib
 import json
+import math
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .subtitles import Cue, build_plain_text, build_srt, display_width, normalize_whitespace
+from .subtitles import Cue, build_plain_text, build_srt, display_width, layout_text_blocks, normalize_whitespace
 
 _TIMESTAMP = r"(\d+):([0-5]?\d):([0-5]?\d)[,.](\d{1,3})"
 _TIMESTAMP_LINE_RE = re.compile(
@@ -481,3 +482,163 @@ def delete_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLik
         draft_file_path(draft_dir, srt_path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def _reading_units(text: str) -> float:
+    cjk = 0
+    latin = 0
+    for ch in text:
+        if ch.isspace():
+            continue
+        if ch.isascii() and ch.isalnum():
+            latin += 1
+        elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
+            cjk += 1
+    return cjk + latin * 0.5
+
+
+def auto_fix_subtitles(
+    cues: list[Cue],
+    *,
+    max_line_chars: int = 16,
+    max_lines: int = 2,
+    min_duration_ms: int = 600,
+    max_duration_ms: int = 7000,
+    max_reading_speed: float = 9.0,
+    duration_ms: int | None = None,
+) -> tuple[list[Cue], list[str]]:
+    """一键修复常见字幕质量问题，返回 (修复后的字幕, 修复摘要)。"""
+    actions: list[str] = []
+    removed_empty = 0
+    fixed_punct = 0
+    reflowed = 0
+    overlap_fixed = 0
+    timing_fixed = 0
+    split_long = 0
+
+    staged: list[Cue] = []
+    leading = "，。！？；：、,.!?;:"
+    for cue in cues:
+        if not str(cue.text).strip():
+            removed_empty += 1
+            continue
+        cleaned_lines: list[str] = []
+        for raw_line in str(cue.text).split("\n"):
+            line = raw_line.strip()
+            stripped = line.lstrip(leading).lstrip()
+            if stripped != line:
+                fixed_punct += 1
+            if stripped:
+                cleaned_lines.append(stripped)
+        if not cleaned_lines:
+            removed_empty += 1
+            continue
+        blocks = layout_text_blocks(" ".join(cleaned_lines), max_line_chars, max_lines)
+        if not blocks:
+            removed_empty += 1
+            continue
+        if len(blocks) == 1:
+            staged.append(Cue(cue.start_ms, cue.end_ms, blocks[0].text))
+            continue
+        reflowed += 1
+        weights = [max(0.01, float(b.weight)) for b in blocks]
+        total_w = sum(weights)
+        span = max(len(blocks), cue.end_ms - cue.start_ms)
+        start = cue.start_ms
+        cum = 0.0
+        for i, block in enumerate(blocks):
+            cum += weights[i]
+            end = cue.end_ms if i == len(blocks) - 1 else start + max(1, int(round(span * weights[i] / total_w)))
+            end = max(start + 1, min(cue.end_ms - (len(blocks) - 1 - i), end))
+            staged.append(Cue(start, end, block.text))
+            start = end
+
+    # 修复重叠：优先把后一条开始推到前一条结束后；若前一条过长则收短前一条结束。
+    fixed: list[Cue] = []
+    for cue in staged:
+        if not fixed:
+            fixed.append(cue)
+            continue
+        prev = fixed[-1]
+        if cue.start_ms < prev.end_ms:
+            overlap_fixed += 1
+            if prev.end_ms < cue.end_ms and prev.end_ms > prev.start_ms:
+                cue = Cue(prev.end_ms, cue.end_ms, cue.text)
+            elif cue.start_ms > prev.start_ms:
+                fixed[-1] = Cue(prev.start_ms, cue.start_ms, prev.text)
+            else:
+                cue = Cue(max(prev.end_ms, cue.start_ms), max(cue.end_ms, prev.end_ms + 1), cue.text)
+        fixed.append(cue)
+
+    # 延长过短 / 阅读过快字幕到可用空隙；限制最长显示时间。
+    adjusted: list[Cue] = []
+    n = len(fixed)
+    for i, cue in enumerate(fixed):
+        limit_end = fixed[i + 1].start_ms if i + 1 < n else (duration_ms if duration_ms and duration_ms > 0 else 10**15)
+        if duration_ms and duration_ms > 0:
+            limit_end = min(limit_end, duration_ms)
+        desired = cue.end_ms
+        dur = desired - cue.start_ms
+        if dur < min_duration_ms:
+            desired = max(desired, cue.start_ms + min_duration_ms)
+        units = _reading_units(cue.text)
+        if units > 0 and dur > 0 and units / (dur / 1000.0) > max_reading_speed:
+            desired = max(desired, cue.start_ms + int(math.ceil(units / max_reading_speed * 1000.0)))
+        desired = min(desired, cue.start_ms + max_duration_ms, limit_end)
+        if desired > cue.end_ms:
+            cue = Cue(cue.start_ms, desired, cue.text)
+            timing_fixed += 1
+        adjusted.append(cue)
+
+    # 超出最长时长的字幕继续按文字中点拆分。
+    result: list[Cue] = []
+    stack = list(reversed(adjusted))
+    while stack:
+        cue = stack.pop()
+        dur = cue.end_ms - cue.start_ms
+        compact = normalize_whitespace(cue.text)
+        if dur <= max_duration_ms or len(compact) < 2:
+            result.append(cue)
+            continue
+        mid = len(compact) // 2
+        space = compact.rfind(" ", 0, mid)
+        if space > 0 and space < len(compact) - 1:
+            cut = space
+        else:
+            cut = mid
+        cut = max(1, min(len(compact) - 1, cut))
+        left_text = compact[:cut].strip()
+        right_text = compact[cut:].strip()
+        if not left_text or not right_text:
+            result.append(cue)
+            continue
+        boundary = cue.start_ms + int(round(dur * len(left_text) / float(len(left_text) + len(right_text))))
+        boundary = max(cue.start_ms + 1, min(cue.end_ms - 1, boundary))
+        split_long += 1
+        stack.append(Cue(boundary, cue.end_ms, right_text))
+        stack.append(Cue(cue.start_ms, boundary, left_text))
+
+    # 最终保底：极端输入下若仍重叠，则丢弃无法安全保留的条目并重检。
+    safe: list[Cue] = []
+    for cue in result:
+        if cue.end_ms <= cue.start_ms:
+            continue
+        if safe and cue.start_ms < safe[-1].end_ms:
+            overlap_fixed += 1
+            cue = Cue(safe[-1].end_ms, cue.end_ms, cue.text)
+        if cue.end_ms <= cue.start_ms:
+            continue
+        safe.append(cue)
+    if removed_empty:
+        actions.append(f"删除空字幕 {removed_empty} 条")
+    if fixed_punct:
+        actions.append(f"修复行首标点 {fixed_punct} 处")
+    if reflowed:
+        actions.append(f"重新排版/拆行 {reflowed} 条")
+    if overlap_fixed:
+        actions.append(f"修复时间重叠 {overlap_fixed} 处")
+    if timing_fixed:
+        actions.append(f"调整时长/阅读速度 {timing_fixed} 条")
+    if split_long:
+        actions.append(f"拆分超长字幕 {split_long} 次")
+    return safe, actions
