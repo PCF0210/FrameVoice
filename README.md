@@ -161,7 +161,13 @@ python -m pytest
 - 真实视频的最终字幕质量应结合具体素材、噪声、口音和标点习惯进行评估。
 - 本仓库只包含源码与文档；发布前请按目标环境自行构建并验证 EXE。
 
+## 许可证
+
+本项目源码采用 **Apache License 2.0** 授权，完整条款见根目录 [`LICENSE`](LICENSE)。
+
+你可以在遵守许可证条款的前提下使用、修改、分发本项目源码，包括商业用途；分发时需保留版权与许可声明，并遵守其中的专利授权、修改说明和 NOTICE 等要求。
+
 ## 第三方组件
 
-FFmpeg、PySide6 / Qt 等第三方组件的许可与声明见 [`assets/licenses/THIRD_PARTY_NOTICES.md`](assets/licenses/THIRD_PARTY_NOTICES.md) 及同目录许可证文本。
+FFmpeg、PySide6 / Qt 等第三方组件仍遵循各自许可证，其声明与许可证文本见 [`assets/licenses/THIRD_PARTY_NOTICES.md`](assets/licenses/THIRD_PARTY_NOTICES.md) 及同目录文件；Apache License 2.0 不替代这些第三方许可。
 
