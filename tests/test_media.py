@@ -1,0 +1,184 @@
+from __future__ import annotations
+
+import array
+import math
+import random
+import subprocess
+import wave
+
+import pytest
+
+from shengji.media import (
+    Chunk,
+    MediaError,
+    Pause,
+    detect_silences,
+    extract_chunk_wav,
+    inspect_wav,
+    normalize_pauses,
+    pauses_for_chunk,
+    plan_chunks,
+    probe_media,
+    resolve_tools,
+)
+
+
+def write_tone_wav(path, segments, total_ms=6000, rate=16000):
+    """segments: [(start_ms, end_ms, frequency)] 之外为真正的数字静音。"""
+    samples = array.array("h")
+    for i in range(int(rate * total_ms / 1000)):
+        t = i * 1000 / rate
+        value = 0.0
+        for a, b, f in segments:
+            if a <= t < b:
+                value = 0.25 * math.sin(2 * math.pi * f * i / rate)
+                break
+        samples.append(int(value * 32767))
+    with wave.open(str(path), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(samples.tobytes())
+
+
+def test_normalize_pauses_clip_sort_and_merge():
+    pauses = normalize_pauses(
+        [(500, 900), (0, 100), (700, 1300), (1990, 2500), (100, 50), (-20, 40), (950, 1000)],
+        2000,
+    )
+    assert pauses == [Pause(0, 100), Pause(500, 1300), Pause(1990, 2000)]
+    assert normalize_pauses([], 1000) == []
+
+
+def test_plan_chunks_short_and_empty_pauses():
+    assert plan_chunks(5000) == [Chunk(0, 0, 5000)]
+    assert plan_chunks(24000) == [Chunk(0, 0, 24000)]
+    with pytest.raises(ValueError):
+        plan_chunks(0)
+    with pytest.raises(ValueError):
+        plan_chunks(10000, target_ms=50, max_ms=20000, min_ms=100)
+    with pytest.raises(ValueError):
+        plan_chunks(10000, target_ms=15000, max_ms=10000, min_ms=1000)
+
+
+def test_plan_chunks_prefers_silence_midpoint_near_target():
+    pauses = [Pause(8000, 10_000)]
+    chunks = plan_chunks(60_000, pauses, target_ms=12_000, max_ms=24_000, min_ms=1000)
+    assert chunks[0].end_ms == 9000
+    assert all(c.end_ms - c.start_ms <= 24_000 for c in chunks)
+    assert len(chunks) >= 3
+
+
+def test_plan_chunks_has_no_tiny_tail_and_respects_candidate_window():
+    chunks = plan_chunks(24_100)
+    assert len(chunks) == 2
+    assert 0 < chunks[0].end_ms < 24_100
+    assert 24_100 - chunks[0].end_ms >= 1000
+    assert all(c.end_ms - c.start_ms <= 24_000 for c in chunks)
+
+    # 静音中点离当前 start 太近（会短于 min）时不能选它。
+    chunks = plan_chunks(30_000, [Pause(300, 400)], target_ms=12_000, max_ms=24_000, min_ms=1000)
+    assert chunks[0].end_ms != 350
+
+
+def test_plan_chunks_invariants_randomized():
+    rng = random.Random(20261222)
+    for _ in range(80):
+        duration = rng.randrange(1000, 180_000)
+        raw = []
+        for _ in range(rng.randrange(0, 20)):
+            a = rng.randrange(0, duration)
+            b = rng.randrange(0, duration)
+            if a > b:
+                a, b = b, a
+            raw.append(Pause(a, b))
+        chunks = plan_chunks(duration, raw)
+        assert chunks[0].start_ms == 0
+        assert chunks[-1].end_ms == duration
+        assert all(c.end_ms > c.start_ms for c in chunks)
+        assert all(c.end_ms - c.start_ms <= 24_000 for c in chunks)
+        assert all(chunks[i].start_ms == chunks[i - 1].end_ms for i in range(1, len(chunks)))
+
+
+def test_pauses_for_chunk_clips():
+    pauses = [Pause(0, 2000), Pause(3000, 5000), Pause(8000, 9000)]
+    assert pauses_for_chunk(pauses, 1500, 6500) == [Pause(1500, 2000), Pause(3000, 5000)]
+    assert pauses_for_chunk(pauses, 2000, 3000) == []
+
+
+def test_detect_silences_probe_and_extract_on_real_ffmpeg(work_tmp):
+    tools = resolve_tools()
+    wav = work_tmp / "tone.wav"
+    write_tone_wav(wav, [(0, 1200, 440), (1800, 3200, 660), (4000, 6000, 880)], 6000)
+    info = probe_media(wav, tools)
+    assert info.duration_ms == 6000
+    assert info.has_audio is True and info.has_video is False
+    assert info.sample_rate == 16000 and info.channels == 1
+    pauses = detect_silences(wav, info.duration_ms, tools, noise_db=-35, min_silence_s=0.28)
+    assert len(pauses) == 2
+    assert abs(pauses[0].start_ms - 1200) <= 40 and abs(pauses[0].end_ms - 1800) <= 40
+    assert abs(pauses[1].start_ms - 3200) <= 40 and abs(pauses[1].end_ms - 4000) <= 40
+
+    chunks = plan_chunks(info.duration_ms, pauses, target_ms=3000, max_ms=4000, min_ms=800)
+    assert len(chunks) >= 2
+    for chunk in chunks[:2]:
+        out = work_tmp / f"part_{chunk.index}.wav"
+        extracted = extract_chunk_wav(wav, chunk, out, tools, total_duration_ms=info.duration_ms)
+        assert extracted.wav.channels == 1
+        assert extracted.wav.sample_width_bits == 16
+        assert extracted.wav.sample_rate == 16000
+        assert extracted.wav.frames > 0
+        assert extracted.wav.size_bytes <= 8 * 1024 * 1024
+        expected = chunk.end_ms - chunk.start_ms
+        assert abs(extracted.wav.duration_ms - expected) <= max(120, round(expected * 0.02))
+
+
+def test_probe_reports_audio_video_mismatch_and_no_audio(work_tmp):
+    tools = resolve_tools()
+    video = work_tmp / "mismatch.mp4"
+    proc = subprocess.run(
+        [
+            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=0x152a24:s=160x90:r=15:d=2",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=16000:duration=1.2",
+            "-c:v", "mpeg4", "-q:v", "7", "-c:a", "aac", "-b:a", "48k",
+            "-movflags", "+faststart", str(video),
+        ],
+        capture_output=True, timeout=60,
+    )
+    assert proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-300:]
+    info = probe_media(video, tools)
+    assert info.has_video and info.has_audio
+    assert info.video_duration_ms is not None and info.video_duration_ms > info.audio_duration_ms + 300
+    assert 1000 <= info.audio_duration_ms <= 1600
+
+    no_audio = work_tmp / "no_audio.mp4"
+    proc2 = subprocess.run(
+        [
+            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-f", "lavfi", "-i", "color=c=black:s=160x90:r=15:d=1",
+            "-c:v", "mpeg4", "-q:v", "10", "-an", str(no_audio),
+        ],
+        capture_output=True, timeout=60,
+    )
+    assert proc2.returncode == 0
+    with pytest.raises(MediaError) as info_exc:
+        probe_media(no_audio, tools)
+    assert "音轨" in str(info_exc.value)
+
+
+def test_probe_rejects_missing_and_bad_files(work_tmp):
+    with pytest.raises(MediaError):
+        probe_media(work_tmp / "missing.mp4")
+    bad = work_tmp / "bad.mp4"
+    bad.write_bytes(b"not a real media file")
+    with pytest.raises(MediaError) as exc:
+        probe_media(bad)
+    assert "无法读取" in str(exc.value)
+
+
+def test_inspect_wav_rejects_non_wav(work_tmp):
+    path = work_tmp / "fake.wav"
+    path.write_bytes(b"hello")
+    with pytest.raises(MediaError):
+        inspect_wav(path)

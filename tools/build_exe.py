@@ -1,0 +1,76 @@
+#!/usr/bin/env python3
+"""打包「帧语」单文件夹 EXE（含 assets 与 FFmpeg/FFprobe，附许可证文本）。
+
+在项目 .venv 中运行：
+    .venv\\Scripts\\python.exe tools\\build_exe.py
+"""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+
+def main() -> int:
+    from shengji.media import resolve_tools
+
+    try:
+        import PyInstaller  # noqa: F401
+    except Exception as exc:
+        print("缺少 PyInstaller；请先在项目 .venv 中安装。", exc)
+        return 2
+    tools = resolve_tools()
+    for label, exe in (("ffmpeg", tools.ffmpeg), ("ffprobe", tools.ffprobe)):
+        if not Path(exe).is_file():
+            print(f"找不到 {label}：{exe}")
+            return 2
+    licenses = ROOT / "assets" / "licenses"
+    required = ["FFmpeg-LICENSE.txt", "FFmpeg-README.txt", "LGPL-3.0.txt", "THIRD_PARTY_NOTICES.md"]
+    missing = [name for name in required if not (licenses / name).is_file()]
+    if missing:
+        print("缺少许可证文件：", ", ".join(missing))
+        return 2
+
+    build_root = ROOT / "build"
+    workpath = build_root / "pyinstaller"
+    distpath = ROOT / "dist"
+    for target in (workpath, distpath / "帧语"):
+        if target.exists():
+            shutil.rmtree(target)
+    distpath.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", "PyInstaller",
+        "--noconfirm", "--clean", "--windowed",
+        "--name", "帧语",
+        "--icon", str(ROOT / "assets" / "app.ico"),
+        "--add-data", f"{ROOT / 'assets'};assets",
+        "--add-binary", f"{tools.ffmpeg};assets/bin",
+        "--add-binary", f"{tools.ffprobe};assets/bin",
+        "--distpath", str(distpath),
+        "--workpath", str(workpath),
+        "--specpath", str(build_root),
+        str(ROOT / "run_app.py"),
+    ]
+    print("运行 PyInstaller：", " ".join(cmd[:8]), "...")
+    proc = subprocess.run(cmd, cwd=str(ROOT))
+    if proc.returncode != 0:
+        return proc.returncode
+    exe = distpath / "帧语" / "帧语.exe"
+    print("输出：", exe)
+    if exe.is_file():
+        shutil.copy2(ROOT / "README.md", distpath / "帧语" / "README.md")
+        target_docs = distpath / "帧语" / "docs"
+        if target_docs.exists():
+            shutil.rmtree(target_docs)
+        shutil.copytree(ROOT / "docs", target_docs)
+    return 0 if exe.is_file() else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

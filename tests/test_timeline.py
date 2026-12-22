@@ -1,0 +1,128 @@
+from __future__ import annotations
+
+import pytest
+
+from shengji.media import Pause
+from shengji.subtitles import TextBlock, display_width, unwrap_wrapped_lines
+from shengji.timeline import (
+    SilenceAwareAligner,
+    TimelineError,
+    WeightedAligner,
+    get_aligner,
+)
+
+
+def assert_valid(cues, start, end):
+    assert cues
+    assert cues[0].start_ms >= start
+    assert cues[-1].end_ms <= end
+    prev = start
+    for c in cues:
+        assert c.start_ms >= prev
+        assert c.end_ms > c.start_ms
+        assert c.text.strip()
+        prev = c.end_ms
+
+
+def test_weighted_align_proportions_and_bounds():
+    blocks = [TextBlock("第一条", 2), TextBlock("第二条", 6), TextBlock("第三条", 2)]
+    cues = WeightedAligner().align_blocks(blocks, chunk_start_ms=0, chunk_end_ms=10_000)
+    assert [(c.start_ms, c.end_ms) for c in cues] == [(0, 2000), (2000, 8000), (8000, 10000)]
+    assert [c.text for c in cues] == ["第一条", "第二条", "第三条"]
+    assert_valid(cues, 0, 10000)
+
+
+def test_weighted_empty_and_invalid():
+    assert WeightedAligner().align("", chunk_start_ms=0, chunk_end_ms=1000) == []
+    with pytest.raises(TimelineError):
+        WeightedAligner().align("你好。", chunk_start_ms=1000, chunk_end_ms=1000)
+
+
+def test_silence_aware_trims_edges_and_uses_voiced_time():
+    blocks = [TextBlock("第一句话", 10), TextBlock("第二句话", 10)]
+    cues = SilenceAwareAligner().align_blocks(
+        blocks, chunk_start_ms=0, chunk_end_ms=10_000,
+        pauses=[Pause(0, 1000), Pause(9000, 10_000)],
+    )
+    # 一整个有声区间 1000..9000，中间劈开；头尾静音不显示。
+    assert cues[0].start_ms == 1000
+    assert cues[-1].end_ms == 9000
+    assert cues[0].end_ms == cues[1].start_ms
+    assert_valid(cues, 0, 10000)
+
+
+def test_silence_aware_snaps_to_pause_and_leaves_gap():
+    blocks = [TextBlock("第一句", 10), TextBlock("第二句", 10)]
+    cues = SilenceAwareAligner().align_blocks(
+        blocks, chunk_start_ms=0, chunk_end_ms=12_000, pauses=[Pause(3000, 8000)]
+    )
+    assert [(c.start_ms, c.end_ms) for c in cues] == [(0, 3000), (8000, 12000)]
+
+
+def test_silence_aware_splits_merged_cue_at_long_pause():
+    text = "第一句话先给你说完了。第二句话也在这里说完啦。"
+    aligner = SilenceAwareAligner()
+    merged = aligner.align(text, chunk_start_ms=0, chunk_end_ms=12_000, pauses=[])
+    assert len(merged) == 1 and merged[0].start_ms == 0 and merged[0].end_ms == 12_000
+    cues = aligner.align(
+        text, chunk_start_ms=0, chunk_end_ms=12_000,
+        pauses=[Pause(3000, 8000)], max_line_chars=16,
+    )
+    assert len(cues) == 2
+    assert cues[0].start_ms == 0 and cues[0].end_ms == 3000
+    assert cues[1].start_ms == 8000 and cues[1].end_ms == 12_000
+    assert unwrap_wrapped_lines(cues[0].text) == "第一句话先给你说完了。"
+    assert unwrap_wrapped_lines(cues[1].text) == "第二句话也在这里说完啦。"
+
+
+def test_silence_aware_refinement_preserves_spaces_at_wrap_boundaries():
+    text = "你好世界。 hello world 这是下一句"
+    cues = SilenceAwareAligner().align(
+        text, chunk_start_ms=0, chunk_end_ms=12_000,
+        pauses=[Pause(3000, 8000)], max_line_chars=12,
+    )
+    assert len(cues) == 2
+    assert cues[0].text == "你好世界。"
+    joined = " ".join(c.text.replace("\n", " ") for c in cues)
+    assert "hello world 这是下一句" in joined
+    assert "world这是" not in joined
+
+
+def test_silence_aware_falls_back_to_weighted_when_no_pauses():
+    text = "今天天气不错，我们出去走走吧。好的，出发！"
+    a = SilenceAwareAligner().align(text, chunk_start_ms=0, chunk_end_ms=9000, pauses=[])
+    b = WeightedAligner().align(text, chunk_start_ms=0, chunk_end_ms=9000)
+    assert a == b
+
+
+def test_silence_aware_falls_back_when_fragmented_noise():
+    class Fragmented(SilenceAwareAligner):
+        min_fragment_limit = 3
+        max_fragment_factor = 2
+        min_voiced_ratio = 0.01
+
+    blocks = [TextBlock("只有一句", 5)]
+    pauses = [Pause(i * 1000, i * 1000 + 200) for i in range(1, 7)]
+    cues = Fragmented().align_blocks(blocks, chunk_start_ms=0, chunk_end_ms=8000, pauses=pauses)
+    weighted = WeightedAligner().align_blocks(blocks, chunk_start_ms=0, chunk_end_ms=8000)
+    assert cues == weighted
+
+
+def test_silence_aware_is_deterministic_and_valid_for_mixed_text():
+    text = "Welcome to the show. 欢迎收听今天的节目！这是一段稍微长一点的中文内容，用来验证布局。Goodbye!"
+    pauses = [Pause(0, 500), Pause(3800, 5200), Pause(9000, 10000), Pause(16000, 17000)]
+    aligner = get_aligner("silence_aware")
+    cues = aligner.align(text, chunk_start_ms=0, chunk_end_ms=20_000, pauses=pauses, max_line_chars=16)
+    assert_valid(cues, 0, 20_000)
+    assert all(len(c.text.split("\n")) <= 2 for c in cues)
+    assert all(display_width(line) <= 16 + 1e-9 for c in cues for line in c.text.split("\n"))
+    # 长停顿处不应有字幕横跨
+    for cue in cues:
+        for p in pauses:
+            if p.end_ms - p.start_ms >= 1000:
+                assert not (cue.start_ms <= p.start_ms and cue.end_ms >= p.end_ms)
+
+
+def test_get_aligner_unknown_raises():
+    with pytest.raises(TimelineError):
+        get_aligner("does-not-exist")

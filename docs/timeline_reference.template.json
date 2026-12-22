@@ -1,0 +1,15 @@
+{
+  "schema": 1,
+  "kind": "human",
+  "scenario": "normal",
+  "source": "请填写样本来源、许可与文件名",
+  "annotator": "请填写标注者与标注日期",
+  "spoken_text": "可按需填写整段参考文本；用于人工核对，不参与自动匹配。",
+  "pauses_ms": [
+    [3000, 8000]
+  ],
+  "sentences": [
+    {"text": "第一句参考文字。", "start_ms": 180, "end_ms": 2980},
+    {"text": "第二句参考文字。", "start_ms": 8050, "end_ms": 11500}
+  ]
+}

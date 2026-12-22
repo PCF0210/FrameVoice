@@ -1,0 +1,167 @@
+# 帧语 · FrameVoice
+
+**帧语（FrameVoice）是一款面向 Windows 的语音识别字幕软件**：把视频或音频里的语音识别成文字，自动生成带近似时间轴的 SRT 字幕和 TXT 文稿。
+
+关键词：语音识别 · 视频转字幕 · 音频转文字 · Speech Recognition · ASR · Subtitle Generator
+
+![帧语主界面预览（演示数据）](docs/screenshot-queue.png)
+
+> 截图中的文件名、进度和费用为界面预览用的演示数据，不是真实识别结果。
+
+## 功能
+
+- **视频 / 音频导入**：拖放或批量选择文件，支持 MP4、MOV、MKV、AVI、WebM、MP3、WAV、M4A、FLAC 等常见格式。
+- **智能分片**：FFmpeg 本地提取音频并检测停顿，在停顿处优先切分；目标约 12 秒、最长 24 秒一片。
+- **DeepSeek 语音识别**：默认 4 路并发（可调 1–20），自动检测中文、粤语、英语、日语、韩语等语种。
+- **字幕排版**：按显示宽度换行，每条最多两行；利用停顿修剪头尾静音并在停顿处留白。
+- **任务队列**：展示等待、分析、识别进度、已暂停、已完成、部分完成、待确认和失败状态。
+- **断点续传**：每个成功片段立即写入本机 SQLite；暂停、失败或意外退出后只补未完成片段，已成功片段不重复请求。
+- **结果不确定保护**：请求已发出但结果未知时标记为 uncertain，不会自动重发；必须由用户确认，并提示可能再次计费。
+- **SRT / TXT 独立记账**：字幕写好但 TXT 导出失败时保留“部分完成”状态，重试只导出文本，不再次调用 ASR。
+- **本机隐私保护**：API Key 使用 Windows DPAPI 加密保存，不写入日志；只上传切出的音频片段，不上传视频画面或源文件名。
+
+## 界面预览
+
+| 空状态 | 设置 |
+| --- | --- |
+| ![空状态](docs/screenshot-empty.png) | ![设置](docs/screenshot-settings.png) |
+
+| 队列状态（演示） | 使用指南 |
+| --- | --- |
+| ![队列状态](docs/screenshot-queue-states.png) | ![使用指南](docs/screenshot-guide.png) |
+
+## 快速开始
+
+### 环境要求
+
+- Windows 10 / 11 x64
+- Python 3.10+（开发环境为 Python 3.12）
+- FFmpeg 与 FFprobe 在 `PATH` 中，或用 `SHENGJI_FFMPEG` / `SHENGJI_FFPROBE` 指定路径
+
+### 安装与启动
+
+```powershell
+python -m venv .venv
+.venv\Scripts\activate
+python -m pip install -r requirements.txt
+python -m shengji
+```
+
+也可以双击 `启动字幕助手.bat`。脚本会优先使用项目中的 `.venv`，缺少 PySide6 时会尝试安装依赖。
+
+### 配置 API Key
+
+任选一种方式：
+
+1. 打开软件右上角“设置”，粘贴并保存 DeepSeek API Key（界面默认隐藏输入）。
+2. 双击 `配置API密钥.bat`，或运行：
+
+   ```powershell
+   python -m shengji.config --save-key
+   ```
+
+3. 设置环境变量 `DEEPSEEK_API_KEY`（优先级高于本机保存值）。
+
+API Key 只应保存在本机，不要提交到 Git、发给他人或粘贴到公开 Issue 中。
+
+### 生成字幕
+
+1. 把视频或音频拖入窗口。
+2. 选择保存位置、每行字数（10–24）以及是否同时导出 TXT。
+3. 点击“开始识别”。
+4. 完成后打开生成的 `.srt` 文件。
+
+默认输出到源文件所在目录。目标已存在时不会覆盖，而是自动使用 `原名 (2).srt`、`原名 (3).srt` 等名称。
+
+## DeepSeek 语音识别接口
+
+| 项目 | 说明 |
+| --- | --- |
+| 接口 | `POST https://api.deepseek.com/v1/tools/asr` |
+| 上传字段 | multipart 中的 `file` |
+| 音频格式 | 16-bit PCM WAV 或 Ogg Opus；本软件上传 16 kHz 单声道 16-bit WAV |
+| 接口限制 | 最大 8 MiB、最长 120 秒 |
+| 返回内容 | `request_id`、`text`、`duration_ms`，不含词级时间戳 |
+| 并发 | 软件默认 4，可设置 1–20 |
+
+接口细节可能调整，请以 DeepSeek 官方文档和账单为准。
+
+### 失败与重试
+
+- 自动有限重试（最多 4 次尝试）：明确未受理的网络失败、HTTP 408 / 429 / 503，退避并尊重 `Retry-After`。
+- 明确失败不自动重试：400 / 401 / 402 / 403 / 413 / 422 等，界面显示中文原因。
+- 结果不确定：读取超时、连接中断、HTTP 500 / 502 / 504、成功状态但响应非法或请求在途时进程退出。此类片段不会静默重发，需要用户确认后才重试，重试可能再次计费。
+
+## 时间轴说明
+
+DeepSeek ASR 返回整片文字而没有词级时间戳，因此帧语生成的是**近似时间轴**：
+
+1. FFmpeg `silencedetect` 检测停顿（默认 -35 dB、至少 0.28 秒）。
+2. 分片边界优先落在停顿中点。
+3. 文本按标点和显示宽度分行、合并为字幕条。
+4. 利用片内停顿修剪片头片尾静音，在有声时间轴上按口播权重分配时间；遇到长停顿时可拆细字幕条并留白。
+
+它适合快速得到可用的 SRT，但不等同于逐字强制对齐。对时间精度要求高的场景，请自行用真实样本评测。
+
+## 测试与开发工具
+
+```powershell
+python -m pytest
+```
+
+测试覆盖媒体探测与分片、字幕排版、时间轴、检查点、真实 FFmpeg 处理、本地假 ASR 端到端流程、硬杀子进程恢复、界面状态和 Windows 图标设置等。
+
+其他工具：
+
+- `tools/evaluate_timeline.py`：根据参考 JSON 评估 SRT 时间轴误差。
+- `tools/render_previews.py`：重新生成 `docs/` 下的界面预览图。
+- `tools/build_exe.py`：使用 PyInstaller 构建 Windows 单文件夹 EXE（需要本机 FFmpeg / FFprobe 与 PyInstaller）。
+- `tools/asr_smoke.py`：可选的 DeepSeek 真实接口烟测；会发起可能计费的请求，没有配置 Key 时不会发送请求。
+- `tools/make_tts_sample.py`：生成烟测用的合成语音样本。
+
+## 项目结构
+
+```text
+├─ shengji/                 桌面应用与识别核心
+│  ├─ __main__.py           入口、主题、图标、单实例
+│  ├─ main_window.py        主窗口、任务队列、工作线程
+│  ├─ widgets.py / dialogs.py / theme.py
+│  ├─ asr.py                DeepSeek ASR 请求、响应校验、失败分类
+│  ├─ media.py              FFmpeg 探测、静音检测、分片、WAV 校验
+│  ├─ subtitles.py          分句、换行、SRT/TXT 格式
+│  ├─ timeline.py           加权与静音感知时间轴
+│  ├─ checkpoints.py        SQLite 检查点、attempts、artifacts、恢复
+│  ├─ pipeline.py           单文件流水线、并发、重试、原子落盘
+│  ├─ config.py / security.py 设置与 Windows DPAPI 密钥保护
+│  └─ constants.py / paths.py
+├─ tests/                   自动化测试与本地假 ASR 服务
+├─ tools/                   评测、预览、打包与烟测工具
+├─ assets/                  应用图标与第三方许可证
+├─ docs/                    当前界面预览与时间轴参考模板
+├─ 启动字幕助手.bat
+├─ 配置API密钥.bat
+└─ requirements.txt / requirements-dev.txt
+```
+
+说明：内部 Python 包名 `shengji`、环境变量前缀 `SHENGJI_` 与数据目录名 `ShengjiSubtitle` 为兼容已有配置而保留；产品对外名称是 **帧语 · FrameVoice**。
+
+## 隐私与本地数据
+
+- 只有切出的音频片段会发送给 DeepSeek，视频画面、完整视频与源文件名不会上传；上传文件名固定为 `chunk_0001.wav` 这类通用名称。
+- API Key 使用 Windows DPAPI 加密后保存在本机设置文件中，日志与报错经过脱敏。
+- 临时 WAV 位于系统临时目录，正常结束、失败或取消后即删除；崩溃遗留由下次启动清理。
+- 本地数据目录按顺序选择：`SHENGJI_DATA_DIR` → `%APPDATA%\ShengjiSubtitle` → `%LOCALAPPDATA%\ShengjiSubtitle` → 项目内 `.userdata`。
+- `.userdata/`、`var/`、`.venv/`、`build/`、`dist/`、`release/` 等本地目录均被 `.gitignore` 忽略，不应提交到仓库。
+- 任何能使用当前 Windows 会话的人或程序仍可能使用已保存的密钥，请不要分享 `settings.json`。
+
+## 已知限制
+
+- 时间轴是近似值，不提供逐字高亮或卡拉 OK 效果。
+- 不做视频烧录、双语翻译或内嵌字幕编辑。
+- 真实视频的最终字幕质量应结合具体素材、噪声、口音和标点习惯进行评估。
+- 本仓库只包含源码与文档；发布前请按目标环境自行构建并验证 EXE。
+
+## 第三方组件
+
+FFmpeg、PySide6 / Qt 等第三方组件的许可与声明见 [`assets/licenses/THIRD_PARTY_NOTICES.md`](assets/licenses/THIRD_PARTY_NOTICES.md) 及同目录许可证文本。
+
