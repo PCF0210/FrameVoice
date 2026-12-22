@@ -5,9 +5,14 @@ from __future__ import annotations
 import os
 import re
 import uuid
+import hashlib
+import json
+import unicodedata
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 
-from .subtitles import Cue, build_plain_text, build_srt, normalize_whitespace
+from .subtitles import Cue, build_plain_text, build_srt, display_width, normalize_whitespace
 
 _TIMESTAMP = r"(\d+):([0-5]?\d):([0-5]?\d)[,.](\d{1,3})"
 _TIMESTAMP_LINE_RE = re.compile(
@@ -20,6 +25,20 @@ _NO_SPACE_AFTER = set("，。！？；：、…）】》」』”’")
 
 class SubtitleEditError(ValueError):
     """字幕编辑 / 校验失败。"""
+
+
+@dataclass(frozen=True)
+class SubtitleIssue:
+    severity: str  # error | warning
+    code: str
+    message: str
+
+
+@dataclass(frozen=True)
+class EditorDraft:
+    srt_path: str
+    updated_at: str
+    cues: tuple[Cue, ...]
 
 
 def _ms_from_groups(hours: str, minutes: str, seconds: str, millis: str) -> int:
@@ -253,3 +272,206 @@ def insert_cue_at(cues: list[Cue], at_ms: int, duration_ms: int = 0, *, default_
     cue = Cue(pos, pos + length, "新字幕")
     result = sorted(ordered + [cue], key=lambda c: (c.start_ms, c.end_ms))
     return result, result.index(cue)
+
+
+def check_subtitle_quality(
+    cues: list[Cue],
+    *,
+    max_line_chars: int = 16,
+    max_lines: int = 2,
+    min_duration_ms: int = 600,
+    max_duration_ms: int = 7000,
+    max_reading_speed: float = 9.0,
+) -> list[tuple[SubtitleIssue, ...]]:
+    """实时字幕质量检查：时长、阅读速度、行宽、行数、行首标点、空文本与时间重叠。"""
+    results: list[tuple[SubtitleIssue, ...]] = []
+    prev_end = -1
+    for cue in cues:
+        issues: list[SubtitleIssue] = []
+        duration = cue.end_ms - cue.start_ms
+        if cue.start_ms < 0 or duration <= 0:
+            issues.append(SubtitleIssue("error", "time_invalid", "时间范围无效：结束必须晚于开始"))
+        if prev_end >= 0 and cue.start_ms < prev_end:
+            issues.append(SubtitleIssue("error", "overlap", "与上一条字幕时间重叠"))
+        text = str(cue.text)
+        if not text.strip():
+            issues.append(SubtitleIssue("error", "empty", "字幕文本为空"))
+        else:
+            if duration > 0:
+                if duration < min_duration_ms:
+                    issues.append(SubtitleIssue(
+                        "warning", "too_short",
+                        f"显示时间过短（{duration} ms，建议至少 {min_duration_ms} ms）",
+                    ))
+                if duration > max_duration_ms:
+                    issues.append(SubtitleIssue(
+                        "warning", "too_long",
+                        f"显示时间过长（{duration / 1000.0:.1f} 秒，建议不超过 {max_duration_ms / 1000.0:g} 秒）",
+                    ))
+                cjk = 0
+                latin = 0
+                for ch in text:
+                    if ch.isspace():
+                        continue
+                    if ch.isascii() and ch.isalnum():
+                        latin += 1
+                    elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
+                        cjk += 1
+                reading_units = cjk + latin * 0.5
+                if reading_units > 0:
+                    speed = reading_units / (duration / 1000.0)
+                    if speed > max_reading_speed + 1e-9:
+                        issues.append(SubtitleIssue(
+                            "warning", "fast_reading",
+                            f"阅读速度过快（约 {speed:.1f} 字/秒，建议不超过 {max_reading_speed:g} 字/秒）",
+                        ))
+            lines = text.split("\n")
+            if len(lines) > max_lines:
+                issues.append(SubtitleIssue(
+                    "warning", "too_many_lines", f"超过 {max_lines} 行（当前 {len(lines)} 行）",
+                ))
+            for line_no, line in enumerate(lines, start=1):
+                width = display_width(line.strip())
+                if width > max_line_chars + 1e-9:
+                    issues.append(SubtitleIssue(
+                        "warning", "line_too_wide",
+                        f"第 {line_no} 行过宽（{width:.1f}/{max_line_chars} 字宽）",
+                    ))
+                stripped = line.strip()
+                if stripped and stripped[0] in "，。！？；：、,.!?;:":
+                    issues.append(SubtitleIssue(
+                        "warning", "leading_punctuation", f"第 {line_no} 行以标点开头",
+                    ))
+        results.append(tuple(issues))
+        if duration > 0:
+            prev_end = cue.end_ms
+    return results
+
+
+def shift_cues(
+    cues: list[Cue], indices: list[int] | set[int], delta_ms: int, *, duration_ms: int | None = None
+) -> list[Cue]:
+    """批量平移选中字幕的起止时间；自动限制在不越界、不撞到未选中邻条的范围。"""
+    selected = {i for i in indices if 0 <= i < len(cues)}
+    if not selected or delta_ms == 0:
+        return list(cues)
+    n = len(cues)
+    allowed_min = -10**15
+    allowed_max = 10**15
+    for i in sorted(selected):
+        cue = cues[i]
+        lower = -cue.start_ms
+        if i > 0 and (i - 1) not in selected:
+            lower = max(lower, cues[i - 1].end_ms - cue.start_ms)
+        allowed_min = max(allowed_min, lower)
+        upper = (duration_ms - cue.end_ms) if duration_ms and duration_ms > 0 else 10**15
+        if i + 1 < n and (i + 1) not in selected:
+            upper = min(upper, cues[i + 1].start_ms - cue.end_ms)
+        allowed_max = min(allowed_max, upper)
+    if allowed_min > allowed_max:
+        return list(cues)
+    actual = max(allowed_min, min(int(delta_ms), allowed_max))
+    if actual == 0:
+        return list(cues)
+    return [
+        Cue(c.start_ms + actual, c.end_ms + actual, c.text) if i in selected else c
+        for i, c in enumerate(cues)
+    ]
+
+
+def resize_cues(
+    cues: list[Cue], indices: list[int] | set[int], delta_ms: int, *, duration_ms: int | None = None
+) -> list[Cue]:
+    """批量延长（正数）或缩短（负数）选中字幕的结束时间，保证正时长且不与下一条重叠。"""
+    selected = {i for i in indices if 0 <= i < len(cues)}
+    if not selected or delta_ms == 0:
+        return list(cues)
+    n = len(cues)
+    allowed_min = -10**15
+    allowed_max = 10**15
+    for i in sorted(selected):
+        cue = cues[i]
+        allowed_min = max(allowed_min, -(cue.end_ms - cue.start_ms - 1))
+        if i + 1 < n:
+            upper = cues[i + 1].start_ms - cue.end_ms
+        elif duration_ms and duration_ms > 0:
+            upper = duration_ms - cue.end_ms
+        else:
+            upper = 10**15
+        allowed_max = min(allowed_max, upper)
+    if allowed_min > allowed_max:
+        return list(cues)
+    actual = max(allowed_min, min(int(delta_ms), allowed_max))
+    if actual == 0:
+        return list(cues)
+    return [
+        Cue(c.start_ms, c.end_ms + actual, c.text) if i in selected else c
+        for i, c in enumerate(cues)
+    ]
+
+
+def _normalise_path_key(path: str | os.PathLike) -> str:
+    return os.path.normcase(os.path.abspath(str(Path(path))))
+
+
+def draft_file_path(draft_dir: str | os.PathLike, srt_path: str | os.PathLike) -> Path:
+    key = _normalise_path_key(srt_path).encode("utf-8", "surrogatepass")
+    digest = hashlib.sha256(key).hexdigest()[:32]
+    return Path(draft_dir) / f"editor-{digest}.json"
+
+
+def save_editor_draft(
+    draft_dir: str | os.PathLike,
+    srt_path: str | os.PathLike,
+    cues: list[Cue],
+    *,
+    base_mtime_ns: int = 0,
+    base_size: int = 0,
+) -> Path:
+    """把编辑器当前字幕保存为本地恢复草稿（允许暂存尚未通过校验的编辑状态）。"""
+    path = draft_file_path(draft_dir, srt_path)
+    payload = {
+        "version": 1,
+        "srt_path": str(Path(srt_path).resolve()),
+        "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "base_mtime_ns": int(base_mtime_ns),
+        "base_size": int(base_size),
+        "cues": [
+            {"start_ms": int(c.start_ms), "end_ms": int(c.end_ms), "text": c.text}
+            for c in cues
+        ],
+    }
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return path
+
+
+def load_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike) -> EditorDraft | None:
+    path = draft_file_path(draft_dir, srt_path)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict) or data.get("version") != 1:
+            return None
+        if _normalise_path_key(data.get("srt_path", "")) != _normalise_path_key(srt_path):
+            return None
+        raw_cues = data.get("cues")
+        if not isinstance(raw_cues, list):
+            return None
+        cues: list[Cue] = []
+        for item in raw_cues:
+            if not isinstance(item, dict):
+                return None
+            cues.append(Cue(int(item["start_ms"]), int(item["end_ms"]), str(item.get("text", ""))))
+        return EditorDraft(
+            srt_path=str(data.get("srt_path", "")),
+            updated_at=str(data.get("updated_at", "")),
+            cues=tuple(cues),
+        )
+    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        return None
+
+
+def delete_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike) -> None:
+    try:
+        draft_file_path(draft_dir, srt_path).unlink(missing_ok=True)
+    except OSError:
+        pass

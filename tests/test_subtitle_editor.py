@@ -3,12 +3,13 @@ from __future__ import annotations
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QPoint, Qt
-from PySide6.QtGui import QTextCursor
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QMouseEvent, QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
-from framevoice.core.subtitle_edit import parse_srt, save_srt_file
+from framevoice.core.subtitle_edit import draft_file_path, parse_srt, save_srt_file
+from framevoice.core.media import EnergyEnvelope
 from framevoice.core.subtitles import Cue
 from framevoice.ui.subtitle_editor import SubtitleEditorDialog
 from framevoice.ui.theme import apply_application_theme
@@ -21,7 +22,10 @@ def editor_qapp():
     yield app
 
 
-def make_editor(work_tmp, cues, *, duration_ms=8000, with_txt=True):
+def make_editor(
+    work_tmp, cues, *, duration_ms=8000, with_txt=True,
+    autosave_interval_ms=60000, draft_restore=None, max_line_chars=16,
+):
     srt = work_tmp / "edit.srt"
     txt = work_tmp / "edit.txt"
     srt.write_text("", encoding="utf-8")
@@ -36,6 +40,10 @@ def make_editor(work_tmp, cues, *, duration_ms=8000, with_txt=True):
         duration_ms=duration_ms,
         txt_path=txt if with_txt else None,
         enable_media=False,
+        max_line_chars=max_line_chars,
+        draft_dir=work_tmp / "drafts",
+        autosave_interval_ms=autosave_interval_ms,
+        draft_restore=draft_restore,
     )
     dialog.show()
     QTest.qWait(30)
@@ -155,6 +163,7 @@ def test_editor_timeline_and_row_selection_stay_synchronized(work_tmp, editor_qa
         assert dialog.table.item(0, 0).background().style() == Qt.BrushStyle.NoBrush or dialog.table.item(0, 0).background().color().alpha() == 0
 
         # 点击表格行跳转视频位置并更新活动字幕
+        dialog._select_row(2, scroll=False)
         dialog._on_table_cell_clicked(2, 1)
         assert dialog._position_ms == 6000
         assert dialog._active_index == 2
@@ -263,4 +272,198 @@ def test_editor_enter_without_playhead_inside_uses_text_ratio(work_tmp, editor_q
         dialog._dirty = False
         dialog.close()
         dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_waveform_and_dragging_subtitle_boundary(work_tmp, editor_qapp):
+    cues = [Cue(0, 1000, "第一条"), Cue(1500, 3000, "第二条"), Cue(3500, 5000, "第三条")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        levels = tuple(-70.0 + 50.0 * ((i % 40) / 39.0) for i in range(400))
+        dialog.timeline.set_waveform(EnergyEnvelope(frame_ms=20, db=levels))
+        assert len(dialog.timeline._wave_amp) == len(levels)
+        assert 0.0 <= min(dialog.timeline._wave_amp) <= max(dialog.timeline._wave_amp) <= 1.0
+        # 强制触发一次带波形的绘制
+        assert not dialog.timeline.grab().isNull()
+
+        dialog._select_row(1)
+        dialog.timeline.resize(520, 112)
+        QTest.qWait(20)
+        x_end = int(round(dialog.timeline._x_for_ms(3000)))
+        QTest.mousePress(dialog.timeline, Qt.MouseButton.LeftButton, pos=QPoint(x_end, 85))
+        assert dialog.timeline._drag_index == 1
+        assert dialog.timeline._drag_edge == "end"
+        x_new = int(round(dialog.timeline._x_for_ms(2700)))
+        move = QMouseEvent(
+            QEvent.Type.MouseMove, QPointF(x_new, 85), QPointF(x_new, 85),
+            Qt.MouseButton.NoButton, Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier,
+        )
+        # 发送带左键按下的移动事件，模拟拖动结束边界
+        QApplication.sendEvent(dialog.timeline, move)
+        assert "正在拖动第 2 条字幕边界" in dialog.status_label.text()
+        expected_end = dialog.timeline._ms_for_x(x_new)
+        # 释放提交修改
+        QTest.mouseRelease(dialog.timeline, Qt.MouseButton.LeftButton, pos=QPoint(x_new, 85))
+        QTest.qWait(20)
+        assert dialog.cues[1].end_ms == expected_end
+        assert dialog.cues[1].start_ms == 1500 and dialog.cues[1].text == "第二条"
+        assert dialog._dirty and dialog._selected_index() == 1
+        assert "已调整第 2 条字幕" in dialog.status_label.text()
+        dialog._undo()
+        assert dialog.cues[1].end_ms == 3000
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_timeline_zoom_controls_and_horizontal_scroll(work_tmp, editor_qapp):
+    cues = [Cue(1000, 3000, "第一段较长字幕内容"), Cue(4000, 6000, "第二段较长字幕内容")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        QTest.qWait(20)
+        assert dialog.timeline._zoom == 1.0
+        assert (dialog.timeline._view_start_ms, dialog.timeline._view_end_ms) == (0, 8000)
+        assert "全长" in dialog.zoom_label.text()
+        assert dialog.zoom_slider.value() == 0
+        assert not dialog.timeline_scroll.isEnabled()
+        dialog._seek_to(4000)
+        dialog.zoom_slider.setValue(18)
+        zoom_a = 256.0 ** 0.18
+        assert abs(dialog.timeline._zoom - zoom_a) < 1e-6
+        assert dialog.timeline._view_end_ms - dialog.timeline._view_start_ms < 8000
+        assert dialog.timeline._view_start_ms <= 4000 <= dialog.timeline._view_end_ms
+        assert f"{zoom_a:.1f}×" in dialog.zoom_label.text()
+        assert dialog.timeline_scroll.isEnabled()
+        dialog.zoom_slider.setValue(32)
+        span = dialog.timeline._view_end_ms - dialog.timeline._view_start_ms
+        assert span < 4000
+        # 放大后同样 10ms 对应更多像素，方便精细拖动边界
+        px_10ms = dialog.timeline._x_for_ms(4010) - dialog.timeline._x_for_ms(4000)
+        assert px_10ms > max(1.0, dialog.timeline.width() / 8000 * 10)
+        # 横向滚动条平移视窗
+        dialog.timeline_scroll.setValue(1200)
+        assert dialog.timeline._view_start_ms == 1200
+        # 适应全长恢复
+        dialog.btn_zoom_fit.click()
+        assert dialog.zoom_slider.value() == 0
+        assert dialog.timeline._zoom == 1.0
+        assert (dialog.timeline._view_start_ms, dialog.timeline._view_end_ms) == (0, 8000)
+        assert "全长" in dialog.zoom_label.text()
+        assert not dialog.timeline_scroll.isEnabled()
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_quality_check_updates_in_real_time(work_tmp, editor_qapp):
+    cues = [Cue(0, 2000, "正常字幕。")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, max_line_chars=5)
+    try:
+        assert dialog.table.item(0, 4).text() == "✓"
+        assert "全部通过" in dialog.quality_label.text()
+        assert "格式正常" in dialog.issue_label.text()
+        dialog._select_row(0)
+        dialog.text_edit.setPlainText("快" * 30)
+        assert dialog.table.item(0, 4).text().startswith("⚠")
+        assert "警告" in dialog.quality_label.text()
+        assert "阅读速度过快" in dialog.issue_label.text()
+        # 清空文本立即显示错误
+        dialog.text_edit.setPlainText("")
+        assert dialog.table.item(0, 4).text().startswith("✕")
+        assert "错误" in dialog.quality_label.text()
+        assert "字幕文本为空" in dialog.issue_label.text()
+        # 自定义行宽阈值同样实时生效
+        dialog.text_edit.setPlainText("一二三四五六")
+        assert dialog.table.item(0, 4).text().startswith("⚠")
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_multi_select_and_batch_operations(work_tmp, editor_qapp):
+    cues = [Cue(0, 1000, "a"), Cue(1500, 2500, "b"), Cue(3000, 4000, "c"), Cue(5000, 6000, "d")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        dialog._select_rows([1, 2])
+        QTest.qWait(10)
+        assert dialog._selected_rows() == [1, 2]
+        assert dialog._selected_index() == -1
+        assert not dialog.text_edit.isEnabled()
+        assert dialog.btn_batch_left.isEnabled() and dialog.btn_extend.isEnabled()
+        assert dialog.timeline._selected_set == {1, 2}
+
+        dialog._batch_shift(50)
+        assert dialog.cues[1] == Cue(1550, 2550, "b")
+        assert dialog.cues[2] == Cue(3050, 4050, "c")
+        assert dialog._selected_rows() == [1, 2]
+        assert dialog._dirty and "后移 50 ms" in dialog.status_label.text()
+        dialog._undo()
+        assert dialog.cues == cues and dialog._selected_rows() == [1, 2]
+
+        dialog._batch_resize(100)
+        assert dialog.cues[1].end_ms == 2600 and dialog.cues[2].end_ms == 4100
+        assert "延长 100 ms" in dialog.status_label.text()
+        dialog._undo()
+        assert dialog.cues == cues
+
+        dialog._batch_delete()
+        assert [c.text for c in dialog.cues] == ["a", "d"]
+        assert "已删除所选 2 条字幕" in dialog.status_label.text()
+        dialog._undo()
+        assert dialog.cues == cues
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_autosave_draft_and_recover_after_crash(work_tmp, editor_qapp):
+    cues = [Cue(0, 2000, "原始文本")]
+    dialog, srt, _txt = make_editor(work_tmp, cues, autosave_interval_ms=60000)
+    try:
+        dialog._select_row(0)
+        dialog.text_edit.setPlainText("未保存的草稿修改")
+        dialog._autosave_tick()
+        draft_path = draft_file_path(work_tmp / "drafts", srt)
+        assert draft_path.is_file()
+        assert dialog._dirty
+        # 模拟程序崩溃：不调用 close/cleanup，因此草稿不会被删除
+        dialog._draft_timer.stop()
+        dialog.hide()
+        dialog.deleteLater()
+        QTest.qWait(20)
+        # 磁盘上的正式 SRT 还没有被修改
+        assert parse_srt(srt.read_text(encoding="utf-8"))[0].text == "原始文本"
+    finally:
+        try:
+            dialog._dirty = False
+        except Exception:
+            pass
+
+    dialog2, srt2, _txt2 = make_editor(
+        work_tmp, cues, autosave_interval_ms=60000, draft_restore=True,
+    )
+    try:
+        assert srt2 == srt
+        assert dialog2.cues[0].text == "未保存的草稿修改"
+        assert dialog2._dirty and dialog2.btn_save.isEnabled()
+        assert "已恢复上次未保存的草稿" in dialog2.status_label.text()
+        assert dialog2._save() is True
+        assert not draft_path.exists()
+        assert parse_srt(srt.read_text(encoding="utf-8"))[0].text == "未保存的草稿修改"
+    finally:
+        dialog2._dirty = False
+        dialog2.close()
+        dialog2.deleteLater()
         QTest.qWait(20)

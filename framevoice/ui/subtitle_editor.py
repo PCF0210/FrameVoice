@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import os
+import math
 import time
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QItemSelectionModel, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -21,6 +22,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPlainTextEdit,
     QPushButton,
+    QScrollBar,
     QSizePolicy,
     QSlider,
     QSplitter,
@@ -40,19 +42,28 @@ except Exception:  # pragma: no cover - 缺少 QtMultimedia 时仍可编辑字�
     _MEDIA_AVAILABLE = False
 
 from .. import APP_NAME
+from ..common.config import get_data_dir
 from ..common.security import redact_text
 from ..core.subtitle_edit import (
     SubtitleEditError,
+    check_subtitle_quality,
+    delete_editor_draft,
+    draft_file_path,
     format_timecode,
     insert_cue_at,
+    load_editor_draft,
     merge_cues,
     parse_srt,
     parse_timecode,
+    resize_cues,
     save_srt_file,
+    save_editor_draft,
+    shift_cues,
     split_cue,
     split_cue_at_text,
 )
 from ..core.subtitles import Cue, format_srt_time
+from ..core.media import analyze_energy_envelope
 from .dialogs import ask_confirm
 
 
@@ -78,54 +89,183 @@ class CueTextEdit(QPlainTextEdit):
 
 
 class SubtitleTimelineWidget(QWidget):
-    """自绘字幕时间轴：显示字幕块、当前播放位置，支持点击 / 拖动跳转。"""
+    """自绘时间轴：音频波形、字幕块、播放头和可拖动边界。"""
 
     seekRequested = Signal(int)
     cueClicked = Signal(int)
+    boundaryChanging = Signal(int, int, int)
+    boundaryCommitted = Signal(int, int, int)
+    viewChanged = Signal(int, int, float)
 
     def __init__(self, parent: QWidget | None = None):
         super().__init__(parent)
         self.setObjectName("subtitleTimeline")
-        self.setMinimumHeight(66)
+        self.setMinimumHeight(112)
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
         self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setMouseTracking(True)
         self._cues: list[Cue] = []
         self._duration_ms = 0
         self._position_ms = 0
         self._selected_index = -1
-        self._dragging = False
+        self._selected_set: set[int] = set()
+        self._scrubbing = False
+        self._drag_index = -1
+        self._drag_edge = ""
+        self._drag_time = 0
+        self._wave_amp: tuple[float, ...] = ()
+        self._wave_frame_ms = 20
+        self._wave_loading = False
+        self._zoom = 1.0
+        self._view_start_ms = 0
+        self._view_end_ms = 0
 
     def set_cues(self, cues: list[Cue], duration_ms: int) -> None:
         self._cues = list(cues)
         self._duration_ms = max(int(duration_ms), max((c.end_ms for c in cues), default=0))
         self._position_ms = min(max(0, self._position_ms), self._duration_ms or 0)
+        self._selected_set = {i for i in self._selected_set if i < len(cues)}
+        if self._duration_ms <= 0:
+            self._zoom = 1.0
+            self._view_start_ms = self._view_end_ms = 0
+        elif self._zoom <= 1.0 + 1e-9:
+            self._view_start_ms = 0
+            self._view_end_ms = self._duration_ms
+        else:
+            span = self._view_span()
+            self._view_start_ms = max(0, min(self._view_start_ms, self._duration_ms - span))
+            self._view_end_ms = min(self._duration_ms, self._view_start_ms + span)
+        self.viewChanged.emit(self._view_start_ms, self._view_end_ms, self._zoom)
+        self.update()
+
+    def set_waveform_loading(self, loading: bool) -> None:
+        self._wave_loading = bool(loading)
+        self.update()
+
+    def set_waveform(self, envelope) -> None:
+        """接收 EnergyEnvelope，把 dB 电平归一化成 0..1 的波形幅度。"""
+        self._wave_loading = False
+        if envelope is None or getattr(envelope, "frame_ms", 0) <= 0 or not getattr(envelope, "db", ()):
+            self._wave_amp = ()
+            self.update()
+            return
+        levels = envelope.db
+        peak = max(levels)
+        floor = peak - 48.0
+        span = max(1.0, peak - floor)
+        self._wave_frame_ms = int(envelope.frame_ms)
+        self._wave_amp = tuple(max(0.0, min(1.0, (v - floor) / span)) for v in levels)
         self.update()
 
     def set_position(self, position_ms: int) -> None:
         self._position_ms = max(0, int(position_ms))
+        if self._zoom > 1.0 + 1e-9 and self._duration_ms > 0:
+            span = max(1, self._view_end_ms - self._view_start_ms)
+            if self._position_ms < self._view_start_ms or self._position_ms > self._view_end_ms:
+                new_start = self._position_ms - span * 0.1
+                self.set_view_start(int(round(new_start)))
         self.update()
 
-    def set_selected(self, index: int) -> None:
-        if index != self._selected_index:
-            self._selected_index = index
-            self.update()
+    def set_selected(self, indices) -> None:
+        if isinstance(indices, int):
+            items = {indices}
+        else:
+            items = {int(i) for i in indices}
+        self._selected_set = {i for i in items if 0 <= i < len(self._cues)}
+        self._selected_index = next(iter(self._selected_set)) if len(self._selected_set) == 1 else -1
+        self.update()
+
+    def _view_span(self) -> int:
+        if self._duration_ms <= 0:
+            return 0
+        return max(1, int(round(self._duration_ms / max(1.0, self._zoom))))
+
+    def set_view_start(self, start_ms: int) -> None:
+        if self._duration_ms <= 0:
+            return
+        span = self._view_span() if self._zoom > 1.0 + 1e-9 else self._duration_ms
+        start = max(0, min(int(start_ms), max(0, self._duration_ms - span)))
+        if start == self._view_start_ms and self._view_start_ms + span == self._view_end_ms:
+            return
+        self._view_start_ms = start
+        self._view_end_ms = min(self._duration_ms, start + span)
+        self.viewChanged.emit(self._view_start_ms, self._view_end_ms, self._zoom)
+        self.update()
+
+    def zoom_by(self, factor: float, *, anchor_ms: int | None = None) -> None:
+        if self._duration_ms <= 0:
+            return
+        new_zoom = max(1.0, min(256.0, self._zoom * float(factor)))
+        if abs(new_zoom - self._zoom) < 1e-9:
+            return
+        old_span = max(1, self._view_end_ms - self._view_start_ms)
+        if anchor_ms is None:
+            anchor = self._position_ms if self._view_start_ms <= self._position_ms <= self._view_end_ms else (self._view_start_ms + self._view_end_ms) // 2
+        else:
+            anchor = max(self._view_start_ms, min(self._view_end_ms, int(anchor_ms)))
+        ratio = (anchor - self._view_start_ms) / float(old_span)
+        self._zoom = new_zoom
+        new_span = self._view_span()
+        start = int(round(anchor - ratio * new_span))
+        start = max(0, min(start, max(0, self._duration_ms - new_span)))
+        self._view_start_ms = start
+        self._view_end_ms = min(self._duration_ms, start + new_span)
+        self.viewChanged.emit(self._view_start_ms, self._view_end_ms, self._zoom)
+        self.update()
+
+    def reset_zoom(self) -> None:
+        if self._duration_ms <= 0:
+            return
+        self._zoom = 1.0
+        self._view_start_ms = 0
+        self._view_end_ms = self._duration_ms
+        self.viewChanged.emit(self._view_start_ms, self._view_end_ms, self._zoom)
+        self.update()
 
     def _x_for_ms(self, ms: int) -> float:
         left, right = 10.0, max(11.0, float(self.width()) - 10.0)
-        duration = max(1, self._duration_ms)
-        ratio = max(0.0, min(1.0, ms / float(duration)))
-        return left + (right - left) * ratio
+        span = max(1, self._view_end_ms - self._view_start_ms)
+        return left + (right - left) * ((ms - self._view_start_ms) / float(span))
 
     def _ms_for_x(self, x: float) -> int:
         left, right = 10.0, max(11.0, float(self.width()) - 10.0)
         ratio = max(0.0, min(1.0, (x - left) / max(1.0, right - left)))
-        return int(round(ratio * self._duration_ms))
+        span = max(1, self._view_end_ms - self._view_start_ms)
+        return int(round(self._view_start_ms + ratio * span))
 
     def _cue_at(self, ms: int) -> int:
         for idx, cue in enumerate(self._cues):
             if cue.start_ms <= ms < cue.end_ms:
                 return idx
         return -1
+
+    def _display_range(self, idx: int) -> tuple[int, int]:
+        cue = self._cues[idx]
+        start, end = cue.start_ms, cue.end_ms
+        if idx == self._drag_index:
+            if self._drag_edge == "start":
+                start = self._drag_time
+            elif self._drag_edge == "end":
+                end = self._drag_time
+        return start, end
+
+    def _edge_at(self, x: float, y: float) -> tuple[int, str]:
+        if not (70.0 <= y <= 104.0):
+            return -1, ""
+        best: tuple[float, int, str] | None = None
+        # 已选中的字幕手柄优先，其次才允许直接抓取其他字幕块的边缘
+        ordered = sorted(range(len(self._cues)), key=lambda i: (i not in self._selected_set, i))
+        for idx in ordered:
+            start, end = self._display_range(idx)
+            if end < self._view_start_ms or start > self._view_end_ms:
+                continue
+            for edge, ms in (("start", start), ("end", end)):
+                dist = abs(self._x_for_ms(ms) - x)
+                if dist <= 7.5 and (best is None or dist < best[0]):
+                    best = (dist, idx, edge)
+        if best is None:
+            return -1, ""
+        return best[1], best[2]
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -140,77 +280,171 @@ class SubtitleTimelineWidget(QWidget):
             p.end()
             return
         left, right = 10.0, max(11.0, float(self.width()) - 10.0)
-        # 时间刻度
+        center = 37.0
+        half = 27.0
+        view_start = self._view_start_ms
+        view_span = max(1, self._view_end_ms - view_start)
         p.setPen(QPen(QColor("#1B3029"), 1))
         for i in range(5):
             x = left + (right - left) * i / 4.0
-            p.drawLine(int(x), 8, int(x), self.height() - 18)
-        # 字幕块
-        for idx, cue in enumerate(self._cues):
-            x1 = self._x_for_ms(cue.start_ms)
-            x2 = self._x_for_ms(cue.end_ms)
-            rect = QRectF(x1, 13, max(3.0, x2 - x1), 30)
-            active = cue.start_ms <= self._position_ms < cue.end_ms
-            selected = idx == self._selected_index
+            p.drawLine(int(x), 6, int(x), 100)
+        p.setPen(QPen(QColor("#1B3A31"), 1))
+        p.drawLine(int(left), int(center), int(right), int(center))
+        # 音频波形：每像素列取覆盖帧的最大幅度
+        if self._wave_amp:
+            p.setPen(QPen(QColor("#30836B"), 1))
+            n = len(self._wave_amp)
+            frame_ms = max(1, self._wave_frame_ms)
+            total_wave_ms = n * frame_ms
+            for px in range(int(left), int(right) + 1):
+                ms = view_start + (px - left) / max(1.0, right - left) * view_span
+                if ms < 0:
+                    continue
+                if ms >= total_wave_ms:
+                    break
+                ms_per_px = view_span / max(1.0, right - left)
+                f0 = max(0, int(ms // frame_ms))
+                f1 = max(f0 + 1, int(((ms + ms_per_px) // frame_ms)) + 1)
+                amp = max(self._wave_amp[f0 : min(n, f1)], default=0.0)
+                if amp > 0.012:
+                    h = max(1.0, amp * half)
+                    p.drawLine(px, int(round(center - h)), px, int(round(center + h)))
+        elif self._wave_loading:
+            p.setPen(QColor("#547268"))
+            p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, "正在分析音频波形…")
+        # 字幕块与拖动手柄
+        for idx, _cue in enumerate(self._cues):
+            start, end = self._display_range(idx)
+            if end <= view_start or start >= self._view_end_ms:
+                continue
+            x1 = self._x_for_ms(max(start, view_start))
+            x2 = self._x_for_ms(min(end, self._view_end_ms))
+            rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
+            active = start <= self._position_ms < end
+            selected = idx in self._selected_set
             if active:
                 p.setBrush(QColor("#BDF475"))
-                p.setPen(QPen(QColor("#E7FFC3"), 1.2))
+                p.setPen(QPen(QColor("#E7FFC3"), 1.1))
             elif selected:
                 p.setBrush(QColor("#2E6B58"))
-                p.setPen(QPen(QColor("#8FF0CD"), 1.2))
+                p.setPen(QPen(QColor("#8FF0CD"), 1.1))
             else:
                 p.setBrush(QColor("#213B34"))
                 p.setPen(QPen(QColor("#345A4D"), 1))
-            p.drawRoundedRect(rect, 5, 5)
-            if rect.width() >= 28:
+            p.drawRoundedRect(rect, 4, 4)
+            if rect.width() >= 26:
                 p.setPen(QColor("#07130F") if active else QColor("#D4E8DE"))
                 p.drawText(
-                    rect.adjusted(5, 0, -4, 0),
+                    rect.adjusted(4, 0, -3, 0),
                     Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    _short_text(cue.text, max(2, int(rect.width() // 11))),
+                    _short_text(self._cues[idx].text, max(2, int(rect.width() // 9))),
                 )
+            if selected:
+                p.setPen(QPen(QColor("#DFFFC1"), 1.4))
+                p.setBrush(QColor("#DFFFC1"))
+                for edge_ms in (start, end):
+                    if view_start <= edge_ms <= self._view_end_ms:
+                        hx = self._x_for_ms(edge_ms)
+                        p.drawRoundedRect(QRectF(hx - 2.5, 73, 5, 24), 2.5, 2.5)
         # 播放头
-        px = self._x_for_ms(self._position_ms)
-        p.setPen(QPen(QColor("#FFCF70"), 2))
-        p.drawLine(int(px), 6, int(px), self.height() - 14)
-        p.setPen(Qt.PenStyle.NoPen)
-        p.setBrush(QColor("#FFCF70"))
-        p.drawEllipse(QRectF(px - 4, 3, 8, 8))
-        # 首尾时间
+        if view_start <= self._position_ms <= self._view_end_ms:
+            px = self._x_for_ms(self._position_ms)
+            p.setPen(QPen(QColor("#FFCF70"), 2))
+            p.drawLine(int(px), 5, int(px), 101)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(QColor("#FFCF70"))
+            p.drawEllipse(QRectF(px - 4, 2, 8, 8))
         p.setPen(QColor("#81998E"))
-        start_text = format_srt_time(0)[3:8]
-        end_text = format_srt_time(self._duration_ms)[:8]
-        p.drawText(QRectF(left, self.height() - 17, 60, 14), Qt.AlignmentFlag.AlignLeft, start_text)
-        p.drawText(QRectF(right - 70, self.height() - 17, 70, 14), Qt.AlignmentFlag.AlignRight, end_text)
+        start_text = format_srt_time(view_start)[:11]
+        end_text = format_srt_time(self._view_end_ms)[:11]
+        p.drawText(QRectF(left, self.height() - 15, 90, 13), Qt.AlignmentFlag.AlignLeft, start_text)
+        p.drawText(QRectF(right - 90, self.height() - 15, 90, 13), Qt.AlignmentFlag.AlignRight, end_text)
         p.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._duration_ms > 0:
-            self._dragging = True
-            ms = self._ms_for_x(event.position().x())
-            idx = self._cue_at(ms)
+            pos = event.position()
+            idx, edge = self._edge_at(pos.x(), pos.y())
             if idx >= 0:
+                self._drag_index = idx
+                self._drag_edge = edge
+                cue = self._cues[idx]
+                self._drag_time = cue.start_ms if edge == "start" else cue.end_ms
                 self.cueClicked.emit(idx)
+                self.update()
+                event.accept()
+                return
+            ms = self._ms_for_x(pos.x())
+            cue_idx = self._cue_at(ms)
+            if cue_idx >= 0:
+                self.cueClicked.emit(cue_idx)
+            self._scrubbing = True
             self.seekRequested.emit(ms)
             event.accept()
             return
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event) -> None:  # noqa: N802
-        if self._dragging and self._duration_ms > 0:
-            self.seekRequested.emit(self._ms_for_x(event.position().x()))
+        pos = event.position()
+        if self._drag_index >= 0 and (event.buttons() & Qt.MouseButton.LeftButton) and self._duration_ms > 0:
+            ms = self._ms_for_x(pos.x())
+            idx = self._drag_index
+            cue = self._cues[idx]
+            if self._drag_edge == "start":
+                lower = self._cues[idx - 1].end_ms if idx > 0 else 0
+                self._drag_time = max(lower, min(cue.end_ms - 1, ms))
+            else:
+                upper = self._cues[idx + 1].start_ms if idx + 1 < len(self._cues) else self._duration_ms
+                self._drag_time = max(cue.start_ms + 1, min(upper, ms))
+            start, end = self._display_range(idx)
+            self.boundaryChanging.emit(idx, start, end)
+            self.update()
             event.accept()
             return
+        if self._scrubbing and self._duration_ms > 0:
+            self.seekRequested.emit(self._ms_for_x(pos.x()))
+            event.accept()
+            return
+        hit_idx, _edge = self._edge_at(pos.x(), pos.y())
+        self.setCursor(Qt.CursorShape.SizeHorCursor if hit_idx >= 0 else Qt.CursorShape.PointingHandCursor)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
-        if self._dragging and event.button() == Qt.MouseButton.LeftButton:
-            self._dragging = False
+        pos = event.position()
+        if self._drag_index >= 0 and event.button() == Qt.MouseButton.LeftButton:
+            idx = self._drag_index
+            start, end = self._display_range(idx)
+            self._drag_index = -1
+            self._drag_edge = ""
+            self.boundaryCommitted.emit(idx, start, end)
+            self.update()
+            event.accept()
+            return
+        if self._scrubbing and event.button() == Qt.MouseButton.LeftButton:
+            self._scrubbing = False
             if self._duration_ms > 0:
-                self.seekRequested.emit(self._ms_for_x(event.position().x()))
+                self.seekRequested.emit(self._ms_for_x(pos.x()))
             event.accept()
             return
         super().mouseReleaseEvent(event)
+
+    def wheelEvent(self, event) -> None:  # noqa: N802
+        if self._duration_ms <= 0:
+            super().wheelEvent(event)
+            return
+        delta = event.angleDelta().y() or event.angleDelta().x()
+        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            anchor = self._ms_for_x(event.position().x())
+            self.zoom_by(1.25 if delta > 0 else 0.8, anchor_ms=anchor)
+            event.accept()
+            return
+        if self._zoom > 1.0 + 1e-9 and delta:
+            span = max(1, self._view_end_ms - self._view_start_ms)
+            step = int(round(span * (0.12 if delta > 0 else -0.12)))
+            self.set_view_start(self._view_start_ms - step)
+            event.accept()
+            return
+        super().wheelEvent(event)
 
 
 class FindReplaceDialog(QDialog):
@@ -283,27 +517,59 @@ class SubtitleEditorDialog(QDialog):
         duration_ms: int | None = None,
         txt_path: str | os.PathLike | None = None,
         enable_media: bool = True,
+        max_line_chars: int = 16,
+        draft_dir: str | os.PathLike | None = None,
+        autosave_interval_ms: int = 2000,
+        draft_restore: bool | None = None,
+        media_tools=None,
     ):
         super().__init__(parent)
         self.setObjectName("subtitleEditor")
         self.setWindowTitle(f"字幕编辑器 · {APP_NAME}")
         self.setModal(True)
-        self.resize(1240, 820)
-        self.setMinimumSize(1040, 700)
+        self.resize(1260, 900)
+        self.setMinimumSize(1080, 760)
 
         self.srt_path = Path(srt_path)
         self.media_path = Path(media_path) if media_path else None
         self.txt_path = Path(txt_path) if txt_path else None
+        self.max_line_chars = max(1, int(max_line_chars))
+        self.draft_dir = Path(draft_dir) if draft_dir is not None else get_data_dir() / "editor_drafts"
+        self._draft_path = draft_file_path(self.draft_dir, self.srt_path)
+        self._autosave_interval_ms = max(200, int(autosave_interval_ms))
+        self._draft_timer: QTimer | None = None
+        self._media_tools = media_tools
         try:
+            stat = self.srt_path.stat()
             raw = self.srt_path.read_text(encoding="utf-8-sig")
         except OSError as exc:
             raise SubtitleEditError(f"无法读取字幕文件：{exc}") from exc
-        self.cues: list[Cue] = parse_srt(raw)
-        self._saved_cues = tuple(self.cues)
+        self._base_mtime_ns = int(stat.st_mtime_ns)
+        self._base_size = int(stat.st_size)
+        file_cues: list[Cue] = parse_srt(raw)
+        self.cues: list[Cue] = list(file_cues)
+        self._saved_cues = tuple(file_cues)
+        self._recovered_draft = False
+        draft = load_editor_draft(self.draft_dir, self.srt_path)
+        if draft is not None and draft.cues != tuple(file_cues):
+            restore = draft_restore
+            if restore is None:
+                restore = ask_confirm(
+                    parent, "发现未保存的字幕草稿",
+                    f"检测到「{self.srt_path.name}」上次有未保存的修改（草稿时间：{draft.updated_at or '未知'}）。\n\n是否恢复这些修改？",
+                    confirm_text="恢复草稿", cancel_text="丢弃草稿",
+                )
+            if restore:
+                self.cues = list(draft.cues)
+                self._recovered_draft = True
+            else:
+                delete_editor_draft(self.draft_dir, self.srt_path)
         self._undo_stack: list[list[Cue]] = []
         self._redo_stack: list[list[Cue]] = []
         self._last_text_edit: tuple[int, float] | None = None
         self._updating_table = False
+        self._updating_timeline_scroll = False
+        self._updating_zoom_slider = False
         self._syncing_selection = False
         self._loading_text = False
         self._dirty = False
@@ -314,13 +580,20 @@ class SubtitleEditorDialog(QDialog):
         self._player = None
         self._audio = None
         self._video_widget = None
+        self._wave_worker: WaveformWorker | None = None
         self.was_saved = False
         self.saved_count = len(self.cues)
 
         self._build_ui(is_video=is_video, enable_media=enable_media)
         self._install_shortcuts()
         self._refresh_table(selected=0 if self.cues else -1)
-        self._set_status(f"已载入 {len(self.cues)} 条字幕" if self.cues else "还没有字幕，点击“新字幕”开始编辑", tone="muted")
+        self._setup_autosave()
+        self._start_waveform_loader(enable_media=enable_media)
+        self._update_dirty_state()
+        if self._recovered_draft:
+            self._set_status("已恢复上次未保存的草稿，请检查后按 Ctrl+S 保存", tone="warn")
+        else:
+            self._set_status(f"已载入 {len(self.cues)} 条字幕" if self.cues else "还没有字幕，点击“新字幕”开始编辑", tone="muted")
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self, *, is_video: bool, enable_media: bool) -> None:
@@ -364,6 +637,27 @@ class SubtitleEditorDialog(QDialog):
         toolbar.addWidget(self.sync_txt_check)
         root.addLayout(toolbar)
 
+        batch_row = QHBoxLayout()
+        batch_row.setSpacing(6)
+        batch_label = QLabel("批量操作")
+        batch_label.setObjectName("editorHint")
+        batch_row.addWidget(batch_label)
+        self.btn_batch_left = QPushButton("整体前移 50ms")
+        self.btn_batch_right = QPushButton("整体后移 50ms")
+        self.btn_extend = QPushButton("延长 50ms")
+        self.btn_shrink = QPushButton("缩短 50ms")
+        self.btn_batch_delete = QPushButton("删除所选")
+        for btn in (self.btn_batch_left, self.btn_batch_right, self.btn_extend, self.btn_shrink, self.btn_batch_delete):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip("在表格中按住 Ctrl 或 Shift 可多选字幕，再执行批量操作")
+            batch_row.addWidget(btn)
+        batch_row.addStretch(1)
+        selection_hint = QLabel("Ctrl / Shift 多选")
+        selection_hint.setObjectName("editorHint")
+        batch_row.addWidget(selection_hint)
+        root.addLayout(batch_row)
+
         self.btn_add.clicked.connect(self._add_cue)
         self.btn_delete.clicked.connect(self._delete_cue)
         self.btn_split.clicked.connect(self._split_selected_cue)
@@ -371,6 +665,11 @@ class SubtitleEditorDialog(QDialog):
         self.btn_undo.clicked.connect(self._undo)
         self.btn_redo.clicked.connect(self._redo)
         self.btn_find.clicked.connect(self._open_find_replace)
+        self.btn_batch_left.clicked.connect(lambda: self._batch_shift(-50))
+        self.btn_batch_right.clicked.connect(lambda: self._batch_shift(50))
+        self.btn_extend.clicked.connect(lambda: self._batch_resize(50))
+        self.btn_shrink.clicked.connect(lambda: self._batch_resize(-50))
+        self.btn_batch_delete.clicked.connect(self._batch_delete)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -380,6 +679,55 @@ class SubtitleEditorDialog(QDialog):
         splitter.setStretchFactor(1, 4)
         splitter.setSizes([670, 540])
         root.addWidget(splitter, 1)
+
+        self.timeline = SubtitleTimelineWidget()
+        self.timeline.seekRequested.connect(self._seek_to)
+        self.timeline.cueClicked.connect(self._on_timeline_cue_clicked)
+        self.timeline.boundaryChanging.connect(self._on_boundary_changing)
+        self.timeline.boundaryCommitted.connect(self._commit_boundary_drag)
+        timeline_header = QHBoxLayout()
+        timeline_header.setSpacing(6)
+        timeline_title = QLabel("字幕时间轴与音频波形（拖动两端手柄微调边界）")
+        timeline_title.setObjectName("editorSectionLabel")
+        timeline_header.addWidget(timeline_title)
+        timeline_header.addStretch(1)
+        zoom_caption = QLabel("缩放")
+        zoom_caption.setObjectName("editorHint")
+        timeline_header.addWidget(zoom_caption)
+        zoom_min = QLabel("1×")
+        zoom_min.setObjectName("editorHint")
+        timeline_header.addWidget(zoom_min)
+        self.zoom_slider = QSlider(Qt.Orientation.Horizontal)
+        self.zoom_slider.setObjectName("zoomSlider")
+        self.zoom_slider.setRange(0, 100)
+        self.zoom_slider.setValue(0)
+        self.zoom_slider.setSingleStep(1)
+        self.zoom_slider.setPageStep(10)
+        self.zoom_slider.setFixedWidth(190)
+        self.zoom_slider.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.zoom_slider.setToolTip("拖动拉条放大 / 缩小时间轴，放大后拖动下方滑条平移（也支持 Ctrl+滚轮）")
+        timeline_header.addWidget(self.zoom_slider)
+        zoom_max = QLabel("256×")
+        zoom_max.setObjectName("editorHint")
+        timeline_header.addWidget(zoom_max)
+        self.zoom_label = QLabel("缩放 1.0× · 全长")
+        self.zoom_label.setObjectName("editorTimeLabel")
+        timeline_header.addWidget(self.zoom_label)
+        self.btn_zoom_fit = QPushButton("适应全长")
+        self.btn_zoom_fit.setProperty("class", "editorTool")
+        self.btn_zoom_fit.setCursor(Qt.CursorShape.PointingHandCursor)
+        timeline_header.addWidget(self.btn_zoom_fit)
+        self.btn_zoom_fit.setToolTip("恢复显示完整时长")
+        root.addLayout(timeline_header)
+        root.addWidget(self.timeline)
+        self.timeline_scroll = QScrollBar(Qt.Orientation.Horizontal)
+        self.timeline_scroll.setObjectName("timelineScroll")
+        self.timeline_scroll.setToolTip("拖动平移放大后的时间轴范围")
+        root.addWidget(self.timeline_scroll)
+        self.timeline.viewChanged.connect(self._on_timeline_view_changed)
+        self.timeline_scroll.valueChanged.connect(self._on_timeline_scroll)
+        self.zoom_slider.valueChanged.connect(self._on_zoom_slider_changed)
+        self.btn_zoom_fit.clicked.connect(lambda: self.zoom_slider.setValue(0))
 
         footer = QHBoxLayout()
         footer.setSpacing(10)
@@ -470,12 +818,7 @@ class SubtitleEditorDialog(QDialog):
         control_row.addWidget(self.time_slider, 1)
         lay.addLayout(control_row)
 
-        self.timeline = SubtitleTimelineWidget()
-        self.timeline.seekRequested.connect(self._seek_to)
-        self.timeline.cueClicked.connect(self._on_timeline_cue_clicked)
-        lay.addWidget(self.timeline)
-
-        hint = QLabel("点击字幕或时间轴可跳转预览 · 拖动时间轴定位 · Ctrl+Space 播放/暂停")
+        hint = QLabel("点击字幕跳转预览 · 下方全宽时间轴显示音频波形，可拖动字幕边界 · Ctrl+Space 播放/暂停")
         hint.setObjectName("editorHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -515,11 +858,11 @@ class SubtitleEditorDialog(QDialog):
         self.list_label = QLabel("字幕列表")
         self.list_label.setObjectName("editorSectionLabel")
         lay.addWidget(self.list_label)
-        self.table = QTableWidget(0, 4)
+        self.table = QTableWidget(0, 5)
         self.table.setObjectName("subtitleTable")
-        self.table.setHorizontalHeaderLabels(["#", "开始", "结束", "字幕文本"])
+        self.table.setHorizontalHeaderLabels(["#", "开始", "结束", "字幕文本", "检查"])
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
-        self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+        self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(
             QAbstractItemView.EditTrigger.DoubleClicked
             | QAbstractItemView.EditTrigger.EditKeyPressed
@@ -534,9 +877,11 @@ class SubtitleEditorDialog(QDialog):
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(3, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(4, QHeaderView.ResizeMode.Fixed)
         self.table.setColumnWidth(0, 42)
         self.table.setColumnWidth(1, 114)
         self.table.setColumnWidth(2, 114)
+        self.table.setColumnWidth(4, 74)
         self.table.itemChanged.connect(self._on_table_item_changed)
         self.table.itemSelectionChanged.connect(self._on_selection_changed)
         self.table.cellClicked.connect(self._on_table_cell_clicked)
@@ -554,7 +899,14 @@ class SubtitleEditorDialog(QDialog):
         self.text_edit.textChanged.connect(self._on_text_changed)
         self.text_edit.splitRequested.connect(self._split_current_cue_at_cursor)
         lay.addWidget(self.text_edit)
-        hint = QLabel("提示：双击“开始 / 结束”单元格可修改时间码；格式 HH:MM:SS,mmm。")
+        self.quality_label = QLabel()
+        self.quality_label.setObjectName("editorQualityLabel")
+        lay.addWidget(self.quality_label)
+        self.issue_label = QLabel()
+        self.issue_label.setObjectName("editorIssueLabel")
+        self.issue_label.setWordWrap(True)
+        lay.addWidget(self.issue_label)
+        hint = QLabel("提示：双击“开始 / 结束”修改时间码；Ctrl / Shift 可多选；拖动时间轴手柄微调边界。")
         hint.setObjectName("editorHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
@@ -574,6 +926,41 @@ class SubtitleEditorDialog(QDialog):
             shortcut.activated.connect(slot)
             self._shortcuts.append(shortcut)
 
+    def _start_waveform_loader(self, *, enable_media: bool) -> None:
+        if not enable_media or self.media_path is None or not self.media_path.is_file():
+            self.timeline.set_waveform(None)
+            return
+        self.timeline.set_waveform_loading(True)
+        envelope = None
+        try:
+            envelope = analyze_energy_envelope(self.media_path, self._media_tools, timeout=300.0)
+        except Exception:
+            envelope = None
+        self.timeline.set_waveform(envelope)
+
+    def _stop_waveform_loader(self) -> None:
+        self._wave_worker = None
+
+    def _setup_autosave(self) -> None:
+        timer = QTimer(self)
+        timer.setInterval(self._autosave_interval_ms)
+        timer.timeout.connect(self._autosave_tick)
+        timer.start()
+        self._draft_timer = timer
+
+    def _autosave_tick(self) -> None:
+        """定时保存未保存草稿；尚未通过最终校验的编辑内容也会保留。"""
+        if self._dirty:
+            try:
+                save_editor_draft(
+                    self.draft_dir, self.srt_path, self.cues,
+                    base_mtime_ns=self._base_mtime_ns, base_size=self._base_size,
+                )
+            except OSError:
+                pass
+        elif self._draft_path.exists():
+            delete_editor_draft(self.draft_dir, self.srt_path)
+
     # -------------------------------------------------------------- helpers
     def cue_count(self) -> int:
         return len(self.cues)
@@ -585,9 +972,15 @@ class SubtitleEditorDialog(QDialog):
             max((c.end_ms for c in self.cues), default=0),
         )
 
+    def _selected_rows(self) -> list[int]:
+        model = self.table.selectionModel()
+        if model is None:
+            return []
+        return sorted({idx.row() for idx in model.selectedRows() if 0 <= idx.row() < len(self.cues)})
+
     def _selected_index(self) -> int:
-        row = self.table.currentRow()
-        return row if 0 <= row < len(self.cues) else -1
+        rows = self._selected_rows()
+        return rows[0] if len(rows) == 1 else -1
 
     def _set_status(self, message: str, *, tone: str = "muted") -> None:
         self.status_label.setText(message)
@@ -599,8 +992,9 @@ class SubtitleEditorDialog(QDialog):
         self.status_label.update()
 
     def _sync_actions(self) -> None:
-        row = self._selected_index()
-        self.btn_delete.setEnabled(row >= 0)
+        rows = self._selected_rows()
+        row = rows[0] if len(rows) == 1 else -1
+        self.btn_delete.setEnabled(bool(rows))
         self.btn_merge.setEnabled(0 <= row < len(self.cues) - 1)
         cue = self.cues[row] if row >= 0 else None
         can_split = cue is not None and cue.start_ms < self._position_ms < cue.end_ms and len("".join(cue.text.split())) >= 2
@@ -609,8 +1003,11 @@ class SubtitleEditorDialog(QDialog):
         self.btn_redo.setEnabled(bool(self._redo_stack))
         self.btn_save.setEnabled(self._dirty)
         self.btn_add.setEnabled(not (self._video_duration_ms > 0 and self._position_ms >= self._video_duration_ms))
-        self.count_label.setText(f"{len(self.cues)} 条字幕")
-        self.list_label.setText(f"字幕列表 · {len(self.cues)} 条")
+        for btn in (self.btn_batch_left, self.btn_batch_right, self.btn_extend, self.btn_shrink, self.btn_batch_delete):
+            btn.setEnabled(bool(rows))
+        selected_text = f" · 已选 {len(rows)} 条" if len(rows) > 1 else ""
+        self.count_label.setText(f"{len(self.cues)} 条字幕{selected_text}")
+        self.list_label.setText(f"字幕列表 · {len(self.cues)} 条{selected_text}")
 
     def _update_dirty_state(self) -> None:
         dirty = tuple(self.cues) != self._saved_cues
@@ -639,7 +1036,8 @@ class SubtitleEditorDialog(QDialog):
             self._last_text_edit = (text_row, now) if text_row is not None else None
         self._redo_stack.clear()
 
-    def _refresh_table(self, selected: int | None = None) -> None:
+    def _refresh_table(self, selected: int | list[int] | None = None) -> None:
+        previous_rows = self._selected_rows()
         self._updating_table = True
         self.table.blockSignals(True)
         self.table.setRowCount(len(self.cues))
@@ -657,8 +1055,13 @@ class SubtitleEditorDialog(QDialog):
             self.table.setItem(row, 1, start_item)
             self.table.setItem(row, 2, end_item)
             self.table.setItem(row, 3, text_item)
+            check_item = QTableWidgetItem("")
+            check_item.setFlags(check_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
+            check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+            self.table.setItem(row, 4, check_item)
         self.table.blockSignals(False)
         self._updating_table = False
+        self._refresh_quality()
         duration = self._timeline_duration()
         self._video_duration_ms = max(self._video_duration_ms, 0)
         self.time_slider.blockSignals(True)
@@ -667,26 +1070,91 @@ class SubtitleEditorDialog(QDialog):
         self.time_slider.blockSignals(False)
         self.timeline.set_cues(self.cues, duration)
         if selected is None:
-            selected = self._selected_index()
-        if 0 <= selected < len(self.cues):
-            self._select_row(selected)
+            rows = previous_rows
+        elif isinstance(selected, int):
+            rows = [selected] if 0 <= selected < len(self.cues) else []
+        else:
+            rows = sorted({int(r) for r in selected if 0 <= int(r) < len(self.cues)})
+        if rows:
+            self._select_rows(rows, scroll=len(rows) == 1)
         else:
             self._syncing_selection = True
             self.table.clearSelection()
             self.table.setCurrentCell(-1, -1)
             self._syncing_selection = False
             self._load_text_editor(-1)
-            self.timeline.set_selected(-1)
+            self.timeline.set_selected([])
         self._active_index = -1
         self._update_active_index(scroll=False)
         self._sync_actions()
+
+    def _refresh_quality(self) -> None:
+        self._quality_issues = check_subtitle_quality(self.cues, max_line_chars=self.max_line_chars)
+        errors = 0
+        warnings = 0
+        self._updating_table = True
+        for row, issues in enumerate(self._quality_issues):
+            item = self.table.item(row, 4)
+            if item is None:
+                continue
+            error_count = sum(1 for i in issues if i.severity == "error")
+            warning_count = len(issues) - error_count
+            errors += error_count
+            warnings += warning_count
+            if error_count:
+                item.setText(f"✕ {error_count}")
+                item.setForeground(QBrush(QColor("#FF9A94")))
+            elif warning_count:
+                item.setText(f"⚠ {warning_count}")
+                item.setForeground(QBrush(QColor("#F6C16B")))
+            else:
+                item.setText("✓")
+                item.setForeground(QBrush(QColor("#84E8B8")))
+            item.setToolTip("\n".join(issue.message for issue in issues) or "格式正常")
+        self._updating_table = False
+        if errors:
+            self.quality_label.setText(f"质量检查：{errors} 个错误 · {warnings} 个警告")
+            tone = "danger"
+        elif warnings:
+            self.quality_label.setText(f"质量检查：{warnings} 个警告")
+            tone = "warn"
+        else:
+            self.quality_label.setText("质量检查：全部通过 ✓")
+            tone = "success"
+        self.quality_label.setProperty("tone", tone)
+        style = self.quality_label.style()
+        if style is not None:
+            style.unpolish(self.quality_label)
+            style.polish(self.quality_label)
+        self.quality_label.update()
+        self._update_issue_label()
+
+    def _update_issue_label(self) -> None:
+        row = self._selected_index()
+        issues = self._quality_issues[row] if 0 <= row < len(getattr(self, "_quality_issues", [])) else ()
+        if not issues:
+            self.issue_label.setText("当前条：格式正常" if row >= 0 else "")
+            self.issue_label.setProperty("tone", "ok")
+        else:
+            lines = [("错误：" if i.severity == "error" else "建议：") + i.message for i in issues]
+            self.issue_label.setText("\n".join(lines))
+            self.issue_label.setProperty("tone", "danger" if any(i.severity == "error" for i in issues) else "warn")
+        style = self.issue_label.style()
+        if style is not None:
+            style.unpolish(self.issue_label)
+            style.polish(self.issue_label)
+        self.issue_label.update()
 
     def _select_row(self, row: int, *, scroll: bool = True) -> None:
         if not (0 <= row < len(self.cues)):
             return
         self._syncing_selection = True
-        self.table.setCurrentCell(row, 1)
-        self.table.selectRow(row)
+        model = self.table.selectionModel()
+        model.clearSelection()
+        model.setCurrentIndex(
+            self.table.model().index(row, 1),
+            QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
+        )
         if scroll:
             item = self.table.item(row, 0)
             if item is not None:
@@ -694,15 +1162,49 @@ class SubtitleEditorDialog(QDialog):
         self._syncing_selection = False
         self._load_text_editor(row)
         self.timeline.set_selected(row)
+        self._update_issue_label()
+        self._sync_actions()
+
+    def _select_rows(self, rows: list[int], *, scroll: bool = False) -> None:
+        rows = sorted({r for r in rows if 0 <= r < len(self.cues)})
+        if not rows:
+            self._syncing_selection = True
+            self.table.clearSelection()
+            self._syncing_selection = False
+            self._load_text_editor(-1)
+            self.timeline.set_selected([])
+            self._sync_actions()
+            return
+        if len(rows) == 1:
+            self._select_row(rows[0], scroll=scroll)
+            return
+        self._syncing_selection = True
+        self.table.clearSelection()
+        model = self.table.selectionModel()
+        flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
+        for row in rows:
+            model.select(self.table.model().index(row, 0), flags)
+        if scroll:
+            item = self.table.item(rows[0], 0)
+            if item is not None:
+                self.table.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+        self._syncing_selection = False
+        self._load_text_editor(-1)
+        self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+        self.timeline.set_selected(rows)
+        self._update_issue_label()
         self._sync_actions()
 
     def _load_text_editor(self, row: int) -> None:
         self._loading_text = True
         if 0 <= row < len(self.cues):
             self.text_edit.setEnabled(True)
+            self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
             self.text_edit.setPlainText(self.cues[row].text)
         else:
             self.text_edit.setEnabled(False)
+            if len(self._selected_rows()) <= 1:
+                self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
             self.text_edit.setPlainText("")
         self._loading_text = False
 
@@ -754,6 +1256,72 @@ class SubtitleEditorDialog(QDialog):
     def _on_timeline_cue_clicked(self, index: int) -> None:
         if 0 <= index < len(self.cues):
             self._select_row(index, scroll=True)
+
+    def _on_timeline_view_changed(self, start_ms: int, end_ms: int, zoom: float) -> None:
+        duration = self.timeline._duration_ms
+        span = max(1, end_ms - start_ms)
+        self._updating_zoom_slider = True
+        self.zoom_slider.blockSignals(True)
+        self.zoom_slider.setValue(int(round(math.log(max(1.0, zoom), 256.0) * 100.0)))
+        self.zoom_slider.blockSignals(False)
+        self._updating_zoom_slider = False
+        self._updating_timeline_scroll = True
+        self.timeline_scroll.blockSignals(True)
+        self.timeline_scroll.setRange(0, max(0, duration - span))
+        self.timeline_scroll.setPageStep(span)
+        self.timeline_scroll.setSingleStep(max(1, span // 100))
+        self.timeline_scroll.setValue(max(0, start_ms))
+        self.timeline_scroll.blockSignals(False)
+        self._updating_timeline_scroll = False
+        self.timeline_scroll.setEnabled(zoom > 1.0 + 1e-9)
+        if zoom <= 1.0 + 1e-9:
+            self.zoom_label.setText("缩放 1.0× · 全长")
+        else:
+            self.zoom_label.setText(
+                f"缩放 {zoom:.1f}× · {format_timecode(start_ms)[3:]} – {format_timecode(end_ms)[3:]}"
+            )
+
+    def _on_timeline_scroll(self, value: int) -> None:
+        if self._updating_timeline_scroll:
+            return
+        self.timeline.set_view_start(int(value))
+
+    def _on_zoom_slider_changed(self, value: int) -> None:
+        if self._updating_zoom_slider:
+            return
+        target = 256.0 ** (max(0, min(100, int(value))) / 100.0)
+        current = max(1.0, self.timeline._zoom)
+        if abs(target - current) > 1e-9:
+            self.timeline.zoom_by(target / current)
+
+    def _on_boundary_changing(self, index: int, start_ms: int, end_ms: int) -> None:
+        if not (0 <= index < len(self.cues)):
+            return
+        old = self.cues[index]
+        changed = start_ms if start_ms != old.start_ms else end_ms
+        self._seek_to(changed)
+        self._set_status(
+            f"正在拖动第 {index + 1} 条字幕边界：{format_timecode(start_ms)} → {format_timecode(end_ms)}",
+            tone="warn",
+        )
+
+    def _commit_boundary_drag(self, index: int, start_ms: int, end_ms: int) -> None:
+        if not (0 <= index < len(self.cues)):
+            return
+        old = self.cues[index]
+        if start_ms == old.start_ms and end_ms == old.end_ms:
+            self._sync_actions()
+            return
+        self._record_undo()
+        self.cues[index] = Cue(start_ms, end_ms, old.text)
+        self._update_dirty_state()
+        self._refresh_table(selected=index)
+        boundary = start_ms if start_ms != old.start_ms else end_ms
+        self._seek_to(boundary)
+        self._set_status(
+            f"已调整第 {index + 1} 条字幕：{format_timecode(start_ms)} → {format_timecode(end_ms)}（Ctrl+Z 可撤销）",
+            tone="warn",
+        )
 
     # ---------------------------------------------------------- media player
     def _toggle_play(self) -> None:
@@ -810,15 +1378,27 @@ class SubtitleEditorDialog(QDialog):
     def _on_selection_changed(self) -> None:
         if self._syncing_selection or self._updating_table:
             return
-        row = self._selected_index()
+        rows = self._selected_rows()
+        row = rows[0] if len(rows) == 1 else -1
         self._load_text_editor(row)
-        self.timeline.set_selected(row)
+        if len(rows) > 1:
+            self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+        self.timeline.set_selected(rows)
+        self._update_issue_label()
         self._sync_actions()
 
     def _on_table_cell_clicked(self, row: int, _column: int) -> None:
         if self._syncing_selection or not (0 <= row < len(self.cues)):
             return
-        self._select_row(row, scroll=False)
+        rows = self._selected_rows()
+        if len(rows) == 1:
+            self._load_text_editor(row)
+            self._update_issue_label()
+        else:
+            self._load_text_editor(-1)
+            self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+        self.timeline.set_selected(rows)
+        self._sync_actions()
         self._seek_to(self.cues[row].start_ms)
 
     def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
@@ -870,6 +1450,7 @@ class SubtitleEditorDialog(QDialog):
             item.setToolTip(new_text)
         self._updating_table = False
         self.timeline.set_cues(self.cues, self._timeline_duration())
+        self._refresh_quality()
         self._update_dirty_state()
 
     # ------------------------------------------------------------- actions
@@ -889,6 +1470,9 @@ class SubtitleEditorDialog(QDialog):
         self._set_status("已插入新字幕，可在下方直接修改文本", tone="warn")
 
     def _delete_cue(self) -> None:
+        if len(self._selected_rows()) > 1:
+            self._batch_delete()
+            return
         row = self._selected_index()
         if row < 0:
             return
@@ -898,6 +1482,53 @@ class SubtitleEditorDialog(QDialog):
         next_row = min(row, len(self.cues) - 1)
         self._refresh_table(selected=next_row)
         self._set_status(f"已删除字幕：{_short_text(removed.text, 24)}", tone="warn")
+
+    def _batch_shift(self, delta_ms: int) -> None:
+        rows = self._selected_rows()
+        if not rows:
+            return
+        duration = self._video_duration_ms if self._video_duration_ms > 0 else None
+        updated = shift_cues(self.cues, rows, delta_ms, duration_ms=duration)
+        if updated == self.cues:
+            self._set_status("所选字幕已到达时间边界或紧邻未选中字幕，无法继续移动", tone="danger")
+            return
+        actual = updated[rows[0]].start_ms - self.cues[rows[0]].start_ms
+        self._record_undo()
+        self.cues = updated
+        self._update_dirty_state()
+        self._refresh_table(selected=rows)
+        direction = "前移" if actual < 0 else "后移"
+        self._set_status(f"已将 {len(rows)} 条字幕整体{direction} {abs(actual)} ms", tone="warn")
+        self._seek_to(self.cues[rows[0]].start_ms)
+
+    def _batch_resize(self, delta_ms: int) -> None:
+        rows = self._selected_rows()
+        if not rows:
+            return
+        duration = self._video_duration_ms if self._video_duration_ms > 0 else None
+        updated = resize_cues(self.cues, rows, delta_ms, duration_ms=duration)
+        if updated == self.cues:
+            self._set_status("所选字幕无法继续延长或缩短（受下一条字幕或最短时长限制）", tone="danger")
+            return
+        actual = updated[rows[0]].end_ms - self.cues[rows[0]].end_ms
+        self._record_undo()
+        self.cues = updated
+        self._update_dirty_state()
+        self._refresh_table(selected=rows)
+        action = "延长" if actual > 0 else "缩短"
+        self._set_status(f"已将 {len(rows)} 条字幕{action} {abs(actual)} ms", tone="warn")
+
+    def _batch_delete(self) -> None:
+        rows = self._selected_rows()
+        if not rows:
+            return
+        self._record_undo()
+        for row in reversed(rows):
+            self.cues.pop(row)
+        self._update_dirty_state()
+        next_row = min(rows[0], len(self.cues) - 1)
+        self._refresh_table(selected=next_row)
+        self._set_status(f"已删除所选 {len(rows)} 条字幕", tone="warn")
 
     def _split_selected_cue(self) -> None:
         row = self._selected_index()
@@ -969,23 +1600,29 @@ class SubtitleEditorDialog(QDialog):
     def _undo(self) -> None:
         if not self._undo_stack:
             return
+        rows = self._selected_rows()
         self._redo_stack.append(list(self.cues))
         self.cues = self._undo_stack.pop()
         self._last_text_edit = None
-        row = min(max(self._selected_index(), 0), len(self.cues) - 1)
+        valid = [r for r in rows if r < len(self.cues)]
+        if not valid and self.cues:
+            valid = [min(max(rows[0] if rows else 0, 0), len(self.cues) - 1)]
         self._update_dirty_state()
-        self._refresh_table(selected=row)
+        self._refresh_table(selected=valid)
         self._set_status("已撤销", tone="warn" if self._dirty else "muted")
 
     def _redo(self) -> None:
         if not self._redo_stack:
             return
+        rows = self._selected_rows()
         self._undo_stack.append(list(self.cues))
         self.cues = self._redo_stack.pop()
         self._last_text_edit = None
-        row = min(max(self._selected_index(), 0), len(self.cues) - 1)
+        valid = [r for r in rows if r < len(self.cues)]
+        if not valid and self.cues:
+            valid = [min(max(rows[0] if rows else 0, 0), len(self.cues) - 1)]
         self._update_dirty_state()
-        self._refresh_table(selected=row)
+        self._refresh_table(selected=valid)
         self._set_status("已重做", tone="warn" if self._dirty else "muted")
 
     # ------------------------------------------------------- find / replace
@@ -1049,11 +1686,11 @@ class SubtitleEditorDialog(QDialog):
         if total <= 0:
             self._set_status(f"未找到“{_short_text(needle, 24)}”", tone="danger")
             return 0
-        row = self._selected_index()
+        rows = self._selected_rows()
         self._record_undo()
         self.cues = [Cue(c.start_ms, c.end_ms, c.text.replace(needle, str(replacement))) for c in self.cues]
         self._update_dirty_state()
-        self._refresh_table(selected=row)
+        self._refresh_table(selected=rows)
         self._set_status(f"已替换 {total} 处文本", tone="warn")
         return total
 
@@ -1067,12 +1704,33 @@ class SubtitleEditorDialog(QDialog):
             return False
         self._saved_cues = tuple(self.cues)
         self._dirty = False
+        try:
+            stat = self.srt_path.stat()
+            self._base_mtime_ns, self._base_size = int(stat.st_mtime_ns), int(stat.st_size)
+        except OSError:
+            pass
+        delete_editor_draft(self.draft_dir, self.srt_path)
         self.was_saved = True
         self.saved_count = count
         self.saved.emit(str(self.srt_path), count)
         self._set_status(f"已保存 · {count} 条字幕" + ("（TXT 稿已同步）" if txt is not None and txt.is_file() else ""), tone="success")
         self._sync_actions()
         return True
+
+    def _cleanup_after_close(self) -> None:
+        self._dirty = False
+        if self._draft_timer is not None:
+            self._draft_timer.stop()
+            self._draft_timer = None
+        self._stop_waveform_loader()
+        if self._player is not None:
+            try:
+                self._player.stop()
+            except Exception:
+                pass
+        if self._find_dialog is not None:
+            self._find_dialog.close()
+        delete_editor_draft(self.draft_dir, self.srt_path)
 
     def _confirm_discard(self) -> bool:
         if not self._dirty:
@@ -1084,17 +1742,12 @@ class SubtitleEditorDialog(QDialog):
 
     def reject(self) -> None:
         if self._confirm_discard():
+            self._cleanup_after_close()
             super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
-        if self._player is not None:
-            try:
-                self._player.stop()
-            except Exception:
-                pass
-        if self._find_dialog is not None:
-            self._find_dialog.close()
         if self._confirm_discard():
+            self._cleanup_after_close()
             event.accept()
         else:
             event.ignore()

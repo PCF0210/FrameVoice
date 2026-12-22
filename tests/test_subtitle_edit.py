@@ -4,14 +4,21 @@ import pytest
 
 from framevoice.core.subtitle_edit import (
     SubtitleEditError,
+    check_subtitle_quality,
+    delete_editor_draft,
+    draft_file_path,
     format_timecode,
     insert_cue_at,
     join_subtitle_text,
+    load_editor_draft,
     merge_cues,
     parse_srt,
     parse_timecode,
     render_srt,
+    resize_cues,
+    save_editor_draft,
     save_srt_file,
+    shift_cues,
     split_cue,
     split_cue_at_text,
     validate_cues,
@@ -149,3 +156,71 @@ def test_save_srt_file_atomic_and_sync_txt(work_tmp):
     with pytest.raises(SubtitleEditError):
         save_srt_file(srt, [Cue(0, 1000, "a"), Cue(900, 1200, "b")])
     assert srt.read_text(encoding="utf-8") == before
+
+
+def test_quality_check_reports_reading_speed_width_and_timing_issues():
+    cues = [
+        Cue(0, 2000, "正常字幕。"),
+        Cue(2000, 2500, "这是非常快的一条字幕"),
+        Cue(3000, 6000, "一二三四五六七八九十一二三四五六七"),
+        Cue(6100, 14000, "超长字幕"),
+        Cue(15000, 17000, "   "),
+        Cue(17100, 19000, "，开头标点"),
+        Cue(19100, 21000, "一\n二\n三"),
+        Cue(20900, 22000, "重叠"),
+    ]
+    issues = check_subtitle_quality(cues, max_line_chars=16)
+    assert len(issues) == len(cues)
+    assert issues[0] == ()
+    codes1 = {i.code for i in issues[1]}
+    assert {"too_short", "fast_reading"} <= codes1
+    assert "line_too_wide" in {i.code for i in issues[2]}
+    assert "too_long" in {i.code for i in issues[3]}
+    assert "empty" in {i.code for i in issues[4]}
+    assert "leading_punctuation" in {i.code for i in issues[5]}
+    assert "too_many_lines" in {i.code for i in issues[6]}
+    overlap = [i for i in issues[7] if i.code == "overlap"]
+    assert overlap and overlap[0].severity == "error"
+    # 自定义每行字宽实时影响检查结果
+    assert check_subtitle_quality([Cue(0, 2000, "一二三四五六")], max_line_chars=5)[0]
+
+
+def test_batch_shift_and_resize_respect_boundaries_and_neighbors():
+    cues = [Cue(0, 1000, "a"), Cue(1500, 2500, "b"), Cue(3000, 4000, "c"), Cue(5000, 6000, "d")]
+    moved = shift_cues(cues, [1, 2], 50, duration_ms=8000)
+    assert moved[1] == Cue(1550, 2550, "b") and moved[2] == Cue(3050, 4050, "c")
+    assert moved[0] == cues[0] and moved[3] == cues[3]
+    # 移动选中单条时受上一条结束 / 下一条开始 / 视频末尾约束
+    assert shift_cues(cues, [1], 2000)[1] == Cue(2000, 3000, "b")
+    assert shift_cues(cues, [1], -5000)[1] == Cue(1000, 2000, "b")
+    assert shift_cues(cues, [0], -100)[0] == cues[0]
+    assert shift_cues(cues, [3], 5000, duration_ms=8000)[3] == Cue(7000, 8000, "d")
+    # 连续多选块整体移动，内部相对时间保持不变
+    block = shift_cues(cues, [0, 1], 100)
+    assert block[:2] == [Cue(100, 1100, "a"), Cue(1600, 2600, "b")]
+
+    extended = resize_cues(cues, [1], 2000, duration_ms=8000)
+    assert extended[1] == Cue(1500, 3000, "b")
+    shrunk = resize_cues(cues, [1], -5000, duration_ms=8000)
+    assert shrunk[1] == Cue(1500, 1501, "b")
+    multi = resize_cues(cues, [0, 1], 100, duration_ms=8000)
+    assert multi[0] == Cue(0, 1100, "a") and multi[1] == Cue(1500, 2600, "b")
+    assert resize_cues(cues, [3], 5000, duration_ms=8000)[3] == Cue(5000, 8000, "d")
+    assert resize_cues(cues, [], 50) == cues
+
+
+def test_editor_draft_roundtrip_isolation_and_corruption(work_tmp):
+    drafts = work_tmp / "drafts"
+    srt_a = work_tmp / "a.srt"
+    srt_b = work_tmp / "b.srt"
+    cues = [Cue(0, 1200, "草稿第一行\n草稿第二行"), Cue(1300, 2400, "")]
+    path = save_editor_draft(drafts, srt_a, cues, base_mtime_ns=123, base_size=456)
+    assert path.is_file() and path == draft_file_path(drafts, srt_a)
+    draft = load_editor_draft(drafts, srt_a)
+    assert draft is not None and list(draft.cues) == cues and draft.updated_at
+    assert load_editor_draft(drafts, srt_b) is None
+    # 损坏的草稿不会导致编辑器崩溃
+    path.write_text("{broken json", encoding="utf-8")
+    assert load_editor_draft(drafts, srt_a) is None
+    delete_editor_draft(drafts, srt_a)
+    assert not path.exists()

@@ -260,6 +260,16 @@ QScrollBar::handle:vertical:hover { background-color: #426152; }
 QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }
 QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }
 QScrollBar:horizontal { height: 0; }
+QScrollBar#timelineScroll:horizontal {
+    height: 12px; background-color: #0A1411; border: 1px solid #1C322A;
+    border-radius: 6px; margin: 0 8px 2px 8px;
+}
+QScrollBar#timelineScroll::handle:horizontal {
+    background-color: #2F6655; border-radius: 4px; min-width: 32px; margin: 2px;
+}
+QScrollBar#timelineScroll::handle:horizontal:hover { background-color: #4C8D78; }
+QScrollBar#timelineScroll::add-line:horizontal, QScrollBar#timelineScroll::sub-line:horizontal { width: 0; }
+QScrollBar#timelineScroll::add-page:horizontal, QScrollBar#timelineScroll::sub-page:horizontal { background: transparent; }
 
 QDialog { background-color: #0D1715; }
 QLabel#dialogTitle { font-size: 21px; font-weight: 700; color: #F3FAF6; }
@@ -296,6 +306,14 @@ QLabel#editorStatus { color: #8DA69A; font-size: 12px; }
 QLabel#editorStatus[tone="success"] { color: #94EDC2; }
 QLabel#editorStatus[tone="warn"] { color: #F2C77F; }
 QLabel#editorStatus[tone="danger"] { color: #FFA59C; }
+QLabel#editorQualityLabel { color: #91A79D; font-size: 12px; font-weight: 700; }
+QLabel#editorQualityLabel[tone="success"] { color: #94EDC2; }
+QLabel#editorQualityLabel[tone="warn"] { color: #F2C77F; }
+QLabel#editorQualityLabel[tone="danger"] { color: #FFA59C; }
+QLabel#editorIssueLabel { color: #8FA99D; font-size: 11px; }
+QLabel#editorIssueLabel[tone="danger"] { color: #FFA59C; }
+QLabel#editorIssueLabel[tone="warn"] { color: #F2C77F; }
+QLabel#editorIssueLabel[tone="ok"] { color: #84E8B8; }
 QFrame#videoPanel {
     background-color: #050A09; border: 1px solid #21352E; border-radius: 15px;
 }
@@ -312,9 +330,9 @@ QPushButton#editorPlayButton {
     border-radius: 9px; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #C9F887, stop:1 #70E7C0);
 }
 QPushButton#editorPlayButton:hover { background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #D7FFA2, stop:1 #8BF0D1); }
-QSlider#editorSlider::groove:horizontal { height: 5px; background: #1E312B; border-radius: 2px; }
-QSlider#editorSlider::sub-page:horizontal { background: #6FE7C0; border-radius: 2px; }
-QSlider#editorSlider::handle:horizontal {
+QSlider#editorSlider::groove:horizontal, QSlider#zoomSlider::groove:horizontal { height: 5px; background: #1E312B; border-radius: 2px; }
+QSlider#editorSlider::sub-page:horizontal, QSlider#zoomSlider::sub-page:horizontal { background: #6FE7C0; border-radius: 2px; }
+QSlider#editorSlider::handle:horizontal, QSlider#zoomSlider::handle:horizontal {
     width: 13px; height: 13px; margin: -4px 0; border-radius: 6px; background: #DFFFC1;
 }
 QTableWidget#subtitleTable {

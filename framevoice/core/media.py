@@ -45,6 +45,9 @@ class MediaTools:
     ffprobe: str
 
 
+_TOOLS_CACHE: dict[tuple, MediaTools] = {}
+
+
 @dataclass(frozen=True)
 class MediaInfo:
     path: str
@@ -136,6 +139,17 @@ def _bundled_tool(name: str) -> str | None:
 
 def resolve_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> MediaTools:
     exe = ".exe" if os.name == "nt" else ""
+    cache_key = (
+        ffmpeg,
+        ffprobe,
+        os.environ.get("SHENGJI_FFMPEG", ""),
+        os.environ.get("SHENGJI_FFPROBE", ""),
+        os.environ.get("PATH", ""),
+        os.environ.get("PATHEXT", ""),
+    )
+    cached = _TOOLS_CACHE.get(cache_key)
+    if cached is not None:
+        return cached
     # 优先级：显式参数 / 环境变量（不存在会报错）→ 随包 assets/bin → PATH。
     ff = _find_tool("ffmpeg", ffmpeg, "FRAMEVOICE_FFMPEG") if (ffmpeg or os.environ.get("FRAMEVOICE_FFMPEG")) else None
     fp = _find_tool("ffprobe", ffprobe, "FRAMEVOICE_FFPROBE") if (ffprobe or os.environ.get("FRAMEVOICE_FFPROBE")) else None
@@ -155,7 +169,9 @@ def resolve_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> Medi
             f"未找到 {missing}。请安装 FFmpeg（包含 ffprobe）并加入 PATH，"
             "或设置 FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE 指向可执行文件。"
         )
-    return MediaTools(ffmpeg=ff, ffprobe=fp)
+    resolved = MediaTools(ffmpeg=ff, ffprobe=fp)
+    _TOOLS_CACHE[cache_key] = resolved
+    return resolved
 
 
 def _decode(data: bytes) -> str:
@@ -392,11 +408,29 @@ def analyze_energy_envelope(
         raise ValueError("sample_rate / frame_ms 必须为正数")
     tools = tools or resolve_tools()
     args = [
-        tools.ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", str(path),
+        tools.ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error", "-i", str(path),
         "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate),
         "-f", "s16le", "-",
     ]
-    code, stdout, stderr = _run_capture(args, timeout=timeout, cancel_event=cancel_event)
+    if cancel_event is not None and cancel_event.is_set():
+        raise MediaCancelled("已取消")
+    try:
+        # 原始 PCM 输出可能超过管道缓冲，使用一次性 communicate 更稳定，避免重复超时轮询。
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError("音频能量分析超时") from exc
+    except OSError as exc:
+        raise MediaError(f"启动音频能量分析失败：{exc}") from exc
+    if cancel_event is not None and cancel_event.is_set():
+        raise MediaCancelled("已取消")
+    code, stdout, stderr = int(proc.returncode), proc.stdout or b"", proc.stderr or b""
     if code != 0:
         raise MediaError("音频能量分析失败：" + _last_meaningful_line(_decode(stderr)))
     usable = len(stdout) // 2 * 2

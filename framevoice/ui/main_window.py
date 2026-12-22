@@ -1183,6 +1183,8 @@ class MainWindow(QMainWindow):
                 is_video=task.is_video,
                 duration_ms=task.duration_ms or 0,
                 txt_path=txt_candidate if txt_candidate.is_file() else None,
+                max_line_chars=self.store.load().max_line_chars,
+                media_tools=self.tools,
             )
         except (SubtitleEditError, OSError) as exc:
             show_warning(self, "无法打开字幕编辑器", f"读取字幕文件失败：\n{exc}")
