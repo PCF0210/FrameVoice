@@ -11,7 +11,7 @@ from PySide6.QtWidgets import QApplication
 from framevoice.core.subtitle_edit import draft_file_path, parse_srt, save_srt_file
 from framevoice.core.media import EnergyEnvelope
 from framevoice.core.subtitles import Cue
-from framevoice.ui.subtitle_editor import SubtitleEditorDialog
+from framevoice.ui.subtitle_editor import ExportDialog, SubtitleEditorDialog
 from framevoice.ui.theme import apply_application_theme
 
 
@@ -595,6 +595,58 @@ def test_editor_one_click_quality_fix_button(work_tmp, editor_qapp):
         # 全部修复后撤销恢复原始内容
         dialog._undo()
         assert dialog.cues == cues
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_export_dialog_and_all_formats(work_tmp, editor_qapp):
+    cues = [Cue(0, 1500, "第一句字幕"), Cue(2000, 3600, "Second line")]
+    dialog, srt, _txt = make_editor(work_tmp, cues)
+    try:
+        export_dialog = ExportDialog(dialog, srt)
+        try:
+            assert export_dialog.format_id() == "srt"
+            assert export_dialog.output_path().suffix == ".srt"
+            # 选择 ASS 后自动换扩展名，并启用样式模板
+            ass_index = export_dialog.format_combo.findData("ass")
+            export_dialog.format_combo.setCurrentIndex(ass_index)
+            assert export_dialog.format_id() == "ass"
+            assert export_dialog.output_path().suffix == ".ass"
+            assert export_dialog.style_combo.isEnabled()
+            export_dialog.style_combo.setCurrentIndex(export_dialog.style_combo.findData("short_video"))
+            assert export_dialog.style_id() == "short_video"
+            assert "短视频" in export_dialog.style_desc.text()
+            # VTT 不使用 ASS 样式
+            export_dialog.format_combo.setCurrentIndex(export_dialog.format_combo.findData("vtt"))
+            assert export_dialog.output_path().suffix == ".vtt"
+            assert not export_dialog.style_combo.isEnabled()
+            assert "不使用" in export_dialog.style_desc.text()
+        finally:
+            export_dialog.deleteLater()
+
+        expected = {
+            "vtt": ("WEBVTT", ".vtt"),
+            "ass": ("[V4+ Styles]", ".ass"),
+            "ssa": ("[V4 Styles]", ".ssa"),
+            "lrc": ("[00:00.00]第一句字幕", ".lrc"),
+            "json": ('"format": "framevoice-subtitles-v1"', ".json"),
+        }
+        for fmt, (marker, ext) in expected.items():
+            target = work_tmp / f"export_{fmt}{ext}"
+            assert dialog._export_subtitles_to(target, fmt, style_id="short_video") is True
+            content = target.read_text(encoding="utf-8")
+            assert marker in content
+            if fmt == "ass":
+                assert "Microsoft YaHei,70" in content
+            assert "已导出" in dialog.status_label.text()
+        # 不支持的格式不会写文件
+        bad = work_tmp / "bad.docx"
+        assert dialog._export_subtitles_to(bad, "docx") is False
+        assert not bad.exists()
     finally:
         dialog._saved_cues = tuple(dialog.cues)
         dialog._dirty = False

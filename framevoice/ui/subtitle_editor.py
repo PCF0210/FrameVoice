@@ -65,6 +65,12 @@ from ..core.subtitle_edit import (
     split_cue,
     split_cue_at_text,
 )
+from ..core.subtitle_formats import (
+    EXPORT_FORMATS,
+    STYLE_BY_ID,
+    STYLE_TEMPLATES,
+    export_subtitle_file,
+)
 from ..core.subtitles import Cue, format_srt_time
 from ..core.media import (
     EnergyEnvelope,
@@ -592,6 +598,116 @@ class FindReplaceDialog(QDialog):
         self.find_edit.returnPressed.connect(self.find_button.click)
 
 
+class ExportDialog(QDialog):
+    """选择导出格式、ASS/SSA 样式模板与目标文件。"""
+
+    def __init__(self, parent: QWidget | None, srt_path: Path):
+        super().__init__(parent)
+        self.setWindowTitle("导出字幕")
+        self.setModal(True)
+        self.setMinimumWidth(520)
+        self.setObjectName("findReplaceDialog")
+        self._srt_path = Path(srt_path)
+        self._known_suffixes = {ext for _fid, _label, ext in EXPORT_FORMATS}
+        root = QVBoxLayout(self)
+        root.setContentsMargins(22, 18, 22, 18)
+        root.setSpacing(12)
+        title = QLabel("导出字幕为其他格式")
+        title.setObjectName("dialogBody")
+        root.addWidget(title)
+        form = QFormLayout()
+        form.setSpacing(10)
+        self.format_combo = QComboBox()
+        self.format_combo.setObjectName("exportCombo")
+        for fid, label, _ext in EXPORT_FORMATS:
+            self.format_combo.addItem(label, fid)
+        form.addRow("字幕格式", self.format_combo)
+        self.style_combo = QComboBox()
+        self.style_combo.setObjectName("exportCombo")
+        for style in STYLE_TEMPLATES:
+            self.style_combo.addItem(style.label, style.template_id)
+        form.addRow("ASS / SSA 样式", self.style_combo)
+        root.addLayout(form)
+        self.style_desc = QLabel()
+        self.style_desc.setObjectName("dialogMuted")
+        self.style_desc.setWordWrap(True)
+        root.addWidget(self.style_desc)
+        path_row = QHBoxLayout()
+        self.path_edit = QLineEdit(str(self._srt_path.with_suffix(".srt")))
+        self.browse_button = QPushButton("浏览…")
+        self.browse_button.setProperty("class", "editorTool")
+        self.browse_button.clicked.connect(self._browse)
+        path_row.addWidget(self.path_edit, 1)
+        path_row.addWidget(self.browse_button)
+        root.addWidget(QLabel("导出到"))
+        root.addLayout(path_row)
+        self.hint = QLabel("VTT 适用于网页与播放器；ASS/SSA 支持字体、颜色、描边和位置模板；LRC 可用于歌词或时间标签。")
+        self.hint.setObjectName("dialogMuted")
+        self.hint.setWordWrap(True)
+        root.addWidget(self.hint)
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
+        cancel = QPushButton("取消")
+        cancel.setProperty("class", "ghost")
+        cancel.clicked.connect(self.reject)
+        self.export_button = QPushButton("导出")
+        self.export_button.setProperty("class", "primarySmall")
+        self.export_button.clicked.connect(self._confirm)
+        buttons.addWidget(cancel)
+        buttons.addWidget(self.export_button)
+        root.addLayout(buttons)
+        self.format_combo.currentIndexChanged.connect(self._on_format_changed)
+        self.style_combo.currentIndexChanged.connect(self._update_style_desc)
+        self._update_style_desc()
+        self._on_format_changed()
+
+    def format_id(self) -> str:
+        return str(self.format_combo.currentData())
+
+    def style_id(self) -> str:
+        return str(self.style_combo.currentData())
+
+    def _format_ext(self, fid: str | None = None) -> str:
+        target = fid or self.format_id()
+        return next((ext for f, _label, ext in EXPORT_FORMATS if f == target), ".srt")
+
+    def _on_format_changed(self, *_args) -> None:
+        ext = self._format_ext()
+        current = Path(self.path_edit.text().strip()) if self.path_edit.text().strip() else self._srt_path.with_suffix(ext)
+        if current.suffix.lower() in self._known_suffixes:
+            self.path_edit.setText(str(current.with_suffix(ext)))
+        is_ass = self.format_id() in {"ass", "ssa"}
+        self.style_combo.setEnabled(is_ass)
+        self._update_style_desc()
+
+    def _update_style_desc(self, *_args) -> None:
+        style = STYLE_BY_ID.get(self.style_id())
+        self.style_desc.setText(style.description if style is not None and self.format_combo.currentData() in {"ass", "ssa"} else "SRT / VTT / LRC / JSON 不使用 ASS 样式模板。")
+
+    def _browse(self) -> None:
+        ext = self._format_ext()
+        label = next((lbl for f, lbl, _e in EXPORT_FORMATS if f == self.format_id()), "字幕文件")
+        path, _ = QFileDialog.getSaveFileName(self, "导出字幕到", self.path_edit.text().strip(), label)
+        if path:
+            if Path(path).suffix == "":
+                path += ext
+            self.path_edit.setText(path)
+
+    def _confirm(self) -> None:
+        text = self.path_edit.text().strip()
+        if not text:
+            self.path_edit.setFocus()
+            return
+        self.accept()
+
+    def output_path(self) -> Path:
+        raw = self.path_edit.text().strip()
+        path = Path(raw).expanduser()
+        if not path.suffix:
+            path = path.with_suffix(self._format_ext())
+        return path
+
+
 class SubtitleEditorDialog(QDialog):
     """字幕编辑器：表格 + 多行文本编辑 + 时间码修改 + 视频预览 + 时间轴联动。"""
 
@@ -845,6 +961,12 @@ class SubtitleEditorDialog(QDialog):
         self.status_label.setObjectName("editorStatus")
         self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
+        self.btn_export = QPushButton("导出为…")
+        self.btn_export.setProperty("class", "editorTool")
+        self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_export.setToolTip("导出为 VTT / ASS / SSA / LRC / JSON / SRT（Ctrl+E）")
+        self.btn_export.clicked.connect(self._open_export_dialog)
+        footer.addWidget(self.btn_export)
         self.btn_close = QPushButton("关闭")
         self.btn_close.setProperty("class", "ghost")
         self.btn_close.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1078,6 +1200,7 @@ class SubtitleEditorDialog(QDialog):
             ("Ctrl+Shift+Z", self._redo),
             ("Ctrl+Space", self._toggle_play),
             ("Ctrl+F", self._open_find_replace),
+            ("Ctrl+E", self._open_export_dialog),
         ):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(slot)
@@ -2008,6 +2131,47 @@ class SubtitleEditorDialog(QDialog):
         return total
 
     # ---------------------------------------------------------- save / close
+    def _open_export_dialog(self) -> None:
+        if not self.cues:
+            self._set_status("还没有字幕可导出", tone="danger")
+            return
+        dialog = ExportDialog(self, self.srt_path)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            return
+        path, fmt, style_id = dialog.output_path(), dialog.format_id(), dialog.style_id()
+        dialog.deleteLater()
+        self._export_subtitles_to(path, fmt, style_id=style_id, confirm_overwrite=True)
+
+    def _export_subtitles_to(
+        self, path: str | os.PathLike, fmt: str, *, style_id: str = "classic", confirm_overwrite: bool = False
+    ) -> bool:
+        target = Path(path)
+        if not self.cues:
+            self._set_status("还没有字幕可导出", tone="danger")
+            return False
+        if confirm_overwrite and target.exists():
+            if not ask_confirm(
+                self, "覆盖已有文件",
+                f"目标文件已存在：\n{target}\n\n是否覆盖？",
+                confirm_text="覆盖导出", cancel_text="取消",
+            ):
+                return False
+        try:
+            export_subtitle_file(
+                target, self.cues, fmt,
+                title=self.srt_path.stem, style_id=style_id,
+            )
+        except (SubtitleEditError, OSError, ValueError) as exc:
+            self._set_status(f"导出失败：{exc}", tone="danger")
+            return False
+        style_label = ""
+        if fmt in {"ass", "ssa"}:
+            style = STYLE_BY_ID.get(style_id)
+            style_label = f"（{style.label}）" if style is not None else ""
+        self._set_status(f"已导出 {fmt.upper()}{style_label}：{target}", tone="success")
+        return True
+
     def _save(self) -> bool:
         if self._is_new_file and not self.cues:
             self._set_status("至少添加或导入一条字幕后才能保存", tone="danger")
