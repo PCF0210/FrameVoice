@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -52,7 +52,9 @@ from ..core.pipeline import (
     PipelineOutcome,
     TranscriptionPipeline,
 )
+from ..core.subtitle_edit import SubtitleEditError
 from .dialogs import GuideDialog, SettingsDialog, ask_confirm, show_warning
+from .subtitle_editor import SubtitleEditorDialog
 from .theme import (
     ACCENT,
     ACCENT_2,
@@ -1050,6 +1052,8 @@ class MainWindow(QMainWindow):
             self._confirm_and_retry(task)
         elif action == "open_srt":
             self._open_task_file(task, prefer="srt")
+        elif action == "edit_srt":
+            self._open_subtitle_editor(task)
         elif action == "open_folder":
             self._open_task_folder(task)
 
@@ -1160,6 +1164,40 @@ class MainWindow(QMainWindow):
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))):
             self._show_toast("无法打开字幕文件，请检查默认程序设置")
+
+    def _open_subtitle_editor(self, task: UiTask) -> None:
+        srt_path = self._task_srt_path(task)
+        if not srt_path:
+            self._show_toast("还没有可编辑的字幕文件")
+            return
+        path = Path(srt_path)
+        if not path.is_file():
+            self._show_toast("字幕文件已不存在，可能被移动或删除了")
+            return
+        txt_candidate = path.with_suffix(".txt")
+        try:
+            dialog = SubtitleEditorDialog(
+                self,
+                srt_path=path,
+                media_path=task.path,
+                is_video=task.is_video,
+                duration_ms=task.duration_ms or 0,
+                txt_path=txt_candidate if txt_candidate.is_file() else None,
+            )
+        except (SubtitleEditError, OSError) as exc:
+            show_warning(self, "无法打开字幕编辑器", f"读取字幕文件失败：\n{exc}")
+            return
+        dialog.exec()
+        saved = dialog.was_saved
+        count = dialog.saved_count
+        dialog.deleteLater()
+        if saved:
+            task.cue_count = count
+            if task.outcome is not None:
+                task.outcome = replace(task.outcome, cue_count=count)
+            self._new_task_card_state(task)
+            self._refresh_queue_ui()
+            self._show_toast(f"字幕已保存，共 {count} 条")
 
     def _open_task_folder(self, task: UiTask) -> None:
         srt_path = self._task_srt_path(task)

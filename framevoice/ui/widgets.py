@@ -568,23 +568,27 @@ class FileCard(QFrame):
         actions.addStretch(1)
         self.btn_secondary = QPushButton("打开目录")
         self.btn_primary = QPushButton("打开字幕")
+        self.btn_extra = QPushButton("打开字幕")
         self.btn_remove = QPushButton("移除")
-        for btn in (self.btn_secondary, self.btn_primary, self.btn_remove):
+        for btn in (self.btn_secondary, self.btn_extra, self.btn_primary, self.btn_remove):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             actions.addWidget(btn)
         right.addLayout(actions)
         outer.addLayout(right, 0)
         self.btn_primary.clicked.connect(lambda: self._emit_action("primary"))
         self.btn_secondary.clicked.connect(lambda: self._emit_action("secondary"))
+        self.btn_extra.clicked.connect(lambda: self._emit_action("extra"))
         self.btn_remove.clicked.connect(lambda: self._emit_action("remove"))
         self.update_from_task(task)
 
     def _emit_action(self, which: str) -> None:
         state = getattr(self._task, "state", "waiting")
         action = {
-            ("done", "primary"): "open_srt",
+            ("done", "primary"): "edit_srt",
+            ("done", "extra"): "open_srt",
             ("done", "secondary"): "open_folder",
             ("partial", "primary"): "retry_export",
+            ("partial", "extra"): "edit_srt",
             ("partial", "secondary"): "open_srt",
             ("failed", "primary"): "retry",
             ("paused", "primary"): "retry",
@@ -638,6 +642,7 @@ class FileCard(QFrame):
         progress_visible = False
         progress_value = int(round(max(0.0, min(1.0, float(getattr(task, "progress", 0.0)))) * 1000))
         btn_primary = ("", "outline", False)
+        btn_extra = ("", "outline", False)
         btn_secondary = ("", "ghost", False)
         btn_remove_visible = False
 
@@ -664,7 +669,8 @@ class FileCard(QFrame):
             if cue_count == 0:
                 detail = "没有识别到可用的语音内容，字幕文件为空。"
                 detail_tone = "warn"
-            btn_primary = ("打开字幕", "outline", True)
+            btn_primary = ("编辑字幕", "primarySmall", True)
+            btn_extra = ("打开字幕", "outline", True)
             btn_secondary = ("打开目录", "ghost", True)
         elif state == "partial":
             tone = "warn"
@@ -672,6 +678,7 @@ class FileCard(QFrame):
             detail = getattr(task, "error", "") or "纯文本稿导出失败，可只重试导出文本。"
             detail_tone = "warn"
             btn_primary = ("重试导出文本", "primarySmall", True)
+            btn_extra = ("编辑字幕", "outline", True)
             btn_secondary = ("打开字幕", "outline", True)
             btn_remove_visible = True
         elif state == "failed":
@@ -708,9 +715,11 @@ class FileCard(QFrame):
         self.progress.setVisible(progress_visible)
         self.progress.setValue(progress_value)
         self._configure_button(self.btn_primary, *btn_primary)
+        self._configure_button(self.btn_extra, *btn_extra)
         self._configure_button(self.btn_secondary, *btn_secondary)
         self._configure_button(self.btn_remove, "移除", "ghost", btn_remove_visible)
         self.btn_primary.setEnabled(self.isEnabled())
+        self.btn_extra.setEnabled(self.isEnabled())
         self.btn_secondary.setEnabled(self.isEnabled())
         self.btn_remove.setEnabled(self.isEnabled())
         self.updateGeometry()

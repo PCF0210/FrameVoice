@@ -15,10 +15,10 @@ import framevoice.ui.main_window as mw
 from framevoice.__main__ import _apply_windows_window_icons
 from framevoice.core.checkpoints import CheckpointRepository
 from framevoice.common.config import SettingsStore
-from framevoice.ui.main_window import MainWindow
+from framevoice.ui.main_window import MainWindow, UiTask
 from framevoice.core.media import resolve_tools
 from framevoice.common.paths import asset_path
-from framevoice.core.pipeline import JobRequest, TranscriptionPipeline
+from framevoice.core.pipeline import JobRequest, PipelineOutcome, TranscriptionPipeline
 from framevoice.ui.theme import apply_application_theme
 from tests.test_pipeline import _success_response, ensure_sample_video
 
@@ -106,7 +106,9 @@ def test_ui_basic_add_run_success_and_state(work_tmp, asr_server, qapp, monkeypa
         assert not Path(task.outcome.srt_path).with_suffix(".txt").exists()
         card = window.cards[task.task_id]
         assert "已完成" in card.status_label.text()
-        assert card.btn_primary.isVisible() and card.btn_primary.text() == "打开字幕"
+        assert card.btn_primary.isVisible() and card.btn_primary.text() == "编辑字幕"
+        assert card.btn_extra.isVisible() and card.btn_extra.text() == "打开字幕"
+        assert card.btn_secondary.isVisible() and card.btn_secondary.text() == "打开目录"
         assert window.drop_zone.isEnabled() and window.options_card.isEnabled()
         assert window.start_button.text() == "已全部完成" and not window.start_button.isEnabled()
         assert repo.list_jobs() == []
@@ -231,4 +233,55 @@ def test_windows_window_icons_use_the_app_icon(qapp):
     finally:
         widget.close()
         widget.deleteLater()
+        QTest.qWait(30)
+
+
+def test_ui_edit_subtitle_action_opens_editor_and_updates_count(work_tmp, qapp, monkeypatch):
+    from framevoice.core.subtitle_edit import save_srt_file
+    from framevoice.core.subtitles import Cue
+
+    window, _store, _repo = make_window(work_tmp, configure_key=False)
+    opened = []
+
+    class FakeEditor:
+        def __init__(self, parent, **kwargs):
+            opened.append(kwargs)
+            self.was_saved = True
+            self.saved_count = 1
+
+        def exec(self):
+            return 1
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(mw, "SubtitleEditorDialog", FakeEditor)
+    srt = work_tmp / "out" / "demo.srt"
+    save_srt_file(srt, [Cue(0, 1000, "修改后的字幕")])
+    video = work_tmp / "demo.mp4"
+    video.write_bytes(b"fake media placeholder")
+    task = UiTask(
+        task_id="edit-task", name="demo.mp4", path=str(video), duration_ms=5000,
+        is_video=True, state="done", cue_count=3, progress=1.0,
+        outcome=PipelineOutcome(job_id="job", status="done", srt_path=str(srt), cue_count=3),
+    )
+    window.tasks.append(task)
+    window._attach_card(task)
+    window._refresh_queue_ui()
+    try:
+        window._on_card_action(task.task_id, "edit_srt")
+        assert len(opened) == 1
+        assert Path(opened[0]["srt_path"]) == srt
+        assert Path(opened[0]["media_path"]) == video
+        assert opened[0]["is_video"] is True and opened[0]["duration_ms"] == 5000
+        assert task.cue_count == 1 and task.outcome.cue_count == 1
+        assert "1 条字幕" in window.cards[task.task_id].status_label.text()
+        # 没有 TXT 时传 None，有 TXT 时传入供同步更新
+        txt = srt.with_suffix(".txt")
+        txt.write_text("旧文本", encoding="utf-8")
+        window._on_card_action(task.task_id, "edit_srt")
+        assert Path(opened[1]["txt_path"]) == txt
+    finally:
+        window.close()
+        window.deleteLater()
         QTest.qWait(30)
