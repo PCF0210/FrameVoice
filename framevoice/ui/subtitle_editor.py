@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
     QDialog,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -64,7 +65,7 @@ from ..core.subtitle_edit import (
 )
 from ..core.subtitles import Cue, format_srt_time
 from ..core.media import analyze_energy_envelope
-from .dialogs import ask_confirm
+from .dialogs import ask_confirm, show_warning
 
 
 def _short_text(text: str, limit: int = 60) -> str:
@@ -522,6 +523,8 @@ class SubtitleEditorDialog(QDialog):
         autosave_interval_ms: int = 2000,
         draft_restore: bool | None = None,
         media_tools=None,
+        create_txt: bool = False,
+        sync_txt_default: bool = True,
     ):
         super().__init__(parent)
         self.setObjectName("subtitleEditor")
@@ -539,14 +542,22 @@ class SubtitleEditorDialog(QDialog):
         self._autosave_interval_ms = max(200, int(autosave_interval_ms))
         self._draft_timer: QTimer | None = None
         self._media_tools = media_tools
-        try:
-            stat = self.srt_path.stat()
-            raw = self.srt_path.read_text(encoding="utf-8-sig")
-        except OSError as exc:
-            raise SubtitleEditError(f"无法读取字幕文件：{exc}") from exc
-        self._base_mtime_ns = int(stat.st_mtime_ns)
-        self._base_size = int(stat.st_size)
-        file_cues: list[Cue] = parse_srt(raw)
+        self._create_txt = bool(create_txt)
+        self._sync_txt_default = bool(sync_txt_default)
+        self._is_new_file = not self.srt_path.exists()
+        if self._is_new_file:
+            self._base_mtime_ns = 0
+            self._base_size = 0
+            file_cues: list[Cue] = []
+        else:
+            try:
+                stat = self.srt_path.stat()
+                raw = self.srt_path.read_text(encoding="utf-8-sig")
+            except OSError as exc:
+                raise SubtitleEditError(f"无法读取字幕文件：{exc}") from exc
+            self._base_mtime_ns = int(stat.st_mtime_ns)
+            self._base_size = int(stat.st_size)
+            file_cues = parse_srt(raw)
         self.cues: list[Cue] = list(file_cues)
         self._saved_cues = tuple(file_cues)
         self._recovered_draft = False
@@ -626,14 +637,16 @@ class SubtitleEditorDialog(QDialog):
         self.btn_undo = QPushButton("撤销")
         self.btn_redo = QPushButton("重做")
         self.btn_find = QPushButton("查找替换")
-        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge, self.btn_undo, self.btn_redo, self.btn_find):
+        self.btn_import = QPushButton("导入字幕…")
+        self.btn_import.setToolTip("导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销")
+        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge, self.btn_undo, self.btn_redo, self.btn_find, self.btn_import):
             btn.setProperty("class", "editorTool")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             toolbar.addWidget(btn)
         toolbar.addStretch(1)
         self.sync_txt_check = QCheckBox("同步更新 TXT 稿（如存在）")
-        self.sync_txt_check.setChecked(True)
-        self.sync_txt_check.setToolTip("勾选后，保存字幕时如果同名字幕旁存在 TXT 文稿，会一并更新其文本。")
+        self.sync_txt_check.setChecked(self._sync_txt_default)
+        self.sync_txt_check.setToolTip("勾选后，保存字幕时同步导出或更新同名 TXT 文稿。")
         toolbar.addWidget(self.sync_txt_check)
         root.addLayout(toolbar)
 
@@ -665,6 +678,7 @@ class SubtitleEditorDialog(QDialog):
         self.btn_undo.clicked.connect(self._undo)
         self.btn_redo.clicked.connect(self._redo)
         self.btn_find.clicked.connect(self._open_find_replace)
+        self.btn_import.clicked.connect(self._import_subtitle_file)
         self.btn_batch_left.clicked.connect(lambda: self._batch_shift(-50))
         self.btn_batch_right.clicked.connect(lambda: self._batch_shift(50))
         self.btn_extend.clicked.connect(lambda: self._batch_resize(50))
@@ -1626,6 +1640,39 @@ class SubtitleEditorDialog(QDialog):
         self._set_status("已重做", tone="warn" if self._dirty else "muted")
 
     # ------------------------------------------------------- find / replace
+    def _import_subtitle_file(self) -> None:
+        start_dir = str(self.srt_path.parent)
+        path, _ = QFileDialog.getOpenFileName(
+            self, "导入已有字幕", start_dir, "SRT 字幕 (*.srt);;所有文件 (*)"
+        )
+        if path:
+            self._import_subtitle_path(path)
+
+    def _import_subtitle_path(self, path: str | os.PathLike) -> bool:
+        source = Path(path)
+        try:
+            imported = parse_srt(source.read_text(encoding="utf-8-sig"))
+            if not imported:
+                raise SubtitleEditError("字幕文件中没有可导入的字幕条目")
+        except (OSError, UnicodeError, SubtitleEditError) as exc:
+            show_warning(self, "无法导入字幕", f"读取字幕文件失败：\n{exc}")
+            return False
+        if self.cues or self._dirty:
+            if not ask_confirm(
+                self, "导入字幕",
+                f"导入「{source.name}」将替换当前编辑器中的 {len(self.cues)} 条字幕。\n"
+                "导入后可用 Ctrl+Z 撤销，是否继续？",
+                confirm_text="导入替换", cancel_text="取消",
+            ):
+                return False
+        self._record_undo()
+        self.cues = imported
+        self._update_dirty_state()
+        self._refresh_table(selected=0)
+        self._seek_to(self.cues[0].start_ms)
+        self._set_status(f"已导入 {len(self.cues)} 条字幕，检查后按 Ctrl+S 保存", tone="warn")
+        return True
+
     def _open_find_replace(self) -> None:
         if self._find_dialog is None:
             self._find_dialog = FindReplaceDialog(self)
@@ -1696,14 +1743,20 @@ class SubtitleEditorDialog(QDialog):
 
     # ---------------------------------------------------------- save / close
     def _save(self) -> bool:
+        if self._is_new_file and not self.cues:
+            self._set_status("至少添加或导入一条字幕后才能保存", tone="danger")
+            return False
         txt = self.txt_path if self.sync_txt_check.isChecked() else None
         try:
-            count = save_srt_file(self.srt_path, self.cues, txt_path=txt)
+            count = save_srt_file(
+                self.srt_path, self.cues, txt_path=txt, create_txt=self._create_txt
+            )
         except (SubtitleEditError, OSError) as exc:
             self._set_status(f"保存失败：{exc}", tone="danger")
             return False
         self._saved_cues = tuple(self.cues)
         self._dirty = False
+        self._is_new_file = False
         try:
             stat = self.srt_path.stat()
             self._base_mtime_ns, self._base_size = int(stat.st_mtime_ns), int(stat.st_size)

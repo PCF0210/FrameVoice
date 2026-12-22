@@ -151,6 +151,11 @@ def test_save_srt_file_atomic_and_sync_txt(work_tmp):
     srt2 = work_tmp / "only.srt"
     save_srt_file(srt2, cues, txt_path=work_tmp / "only.txt")
     assert srt2.is_file() and not (work_tmp / "only.txt").exists()
+    # 手动打字幕可显式要求新建 TXT
+    srt3 = work_tmp / "manual.srt"
+    txt3 = work_tmp / "manual.txt"
+    save_srt_file(srt3, cues, txt_path=txt3, create_txt=True)
+    assert txt3.read_text(encoding="utf-8") == "第一行 续行\nSecond\n"
     # 校验失败不能破坏原文件
     before = srt.read_text(encoding="utf-8")
     with pytest.raises(SubtitleEditError):

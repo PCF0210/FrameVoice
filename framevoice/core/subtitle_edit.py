@@ -133,14 +133,20 @@ def _atomic_write_text(path: Path, text: str) -> None:
             pass
 
 
-def save_srt_file(path: str | os.PathLike, cues: list[Cue], *, txt_path: str | os.PathLike | None = None) -> int:
+def save_srt_file(
+    path: str | os.PathLike,
+    cues: list[Cue],
+    *,
+    txt_path: str | os.PathLike | None = None,
+    create_txt: bool = False,
+) -> int:
     """校验并原子保存 SRT；若 txt_path 已存在则同步更新纯文本稿。返回字幕条数。"""
     payload = render_srt(cues)
     target = Path(path)
     _atomic_write_text(target, payload)
     if txt_path is not None:
         txt = Path(txt_path)
-        if txt.is_file():
+        if txt.is_file() or create_txt:
             plain = build_plain_text([normalize_whitespace(c.text.replace("\n", " ")) for c in cues])
             _atomic_write_text(txt, plain)
     return len(cues)

@@ -46,8 +46,10 @@ from ..core.asr import get_default_endpoint
 from ..core.checkpoints import CheckpointError, CheckpointRepository, open_checkpoints
 from ..core.media import MediaError, MediaTools, probe_media, resolve_tools
 from ..core.pipeline import (
+    _allocate_output_paths,
     JobRequest,
     PipelineCancelled,
+    PipelineError,
     PipelineEvent,
     PipelineOutcome,
     TranscriptionPipeline,
@@ -1054,6 +1056,8 @@ class MainWindow(QMainWindow):
             self._open_task_file(task, prefer="srt")
         elif action == "edit_srt":
             self._open_subtitle_editor(task)
+        elif action == "manual_edit":
+            self._open_manual_subtitle_editor(task)
         elif action == "open_folder":
             self._open_task_folder(task)
 
@@ -1200,6 +1204,64 @@ class MainWindow(QMainWindow):
             self._new_task_card_state(task)
             self._refresh_queue_ui()
             self._show_toast(f"字幕已保存，共 {count} 条")
+
+    def _open_manual_subtitle_editor(self, task: UiTask) -> None:
+        """普通视频不调用 ASR，直接从空字幕开始手动打字幕。"""
+        if task.state != "waiting" or task.job_id is not None:
+            self._show_toast("当前任务已开始识别，不能切换到手动模式")
+            return
+        settings = self.store.load()
+        if settings.output_mode == "custom" and settings.output_dir:
+            out_dir = Path(settings.output_dir).expanduser().resolve()
+        else:
+            out_dir = Path(task.path).resolve().parent
+        try:
+            out_dir.mkdir(parents=True, exist_ok=True)
+            reserved = self.repo.reserved_output_paths() if self.repo is not None else set()
+            paths = _allocate_output_paths(
+                out_dir, Path(task.path).stem, bool(settings.save_txt), reserved=reserved
+            )
+        except (OSError, PipelineError) as exc:
+            show_warning(self, "无法开始手动打字幕", f"无法准备输出路径：\n{exc}")
+            return
+        srt_path = paths["srt"]
+        txt_path = paths["txt"]
+        try:
+            dialog = SubtitleEditorDialog(
+                self,
+                srt_path=srt_path,
+                media_path=task.path,
+                is_video=task.is_video,
+                duration_ms=task.duration_ms or 0,
+                txt_path=txt_path,
+                create_txt=True,
+                sync_txt_default=bool(settings.save_txt),
+                max_line_chars=settings.max_line_chars,
+                media_tools=self.tools,
+            )
+        except (SubtitleEditError, OSError) as exc:
+            show_warning(self, "无法打开字幕编辑器", str(exc))
+            return
+        dialog.exec()
+        saved = dialog.was_saved
+        count = dialog.saved_count
+        dialog.deleteLater()
+        if not saved or count <= 0:
+            return
+        task.state = "done"
+        task.progress = 1.0
+        task.error = ""
+        task.cue_count = count
+        task.outcome = PipelineOutcome(
+            job_id=task.task_id, status="done",
+            srt_path=str(srt_path),
+            txt_path=str(txt_path) if txt_path.is_file() else None,
+            cue_count=count, chunk_count=0, total_chunks=0,
+            audio_duration_ms=task.duration_ms or 0, completed_chunks=0,
+        )
+        self._new_task_card_state(task)
+        self._refresh_queue_ui()
+        self._show_toast(f"手动字幕已保存，共 {count} 条")
 
     def _open_task_folder(self, task: UiTask) -> None:
         srt_path = self._task_srt_path(task)

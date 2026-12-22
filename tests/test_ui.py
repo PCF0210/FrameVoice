@@ -285,3 +285,62 @@ def test_ui_edit_subtitle_action_opens_editor_and_updates_count(work_tmp, qapp, 
         window.close()
         window.deleteLater()
         QTest.qWait(30)
+
+
+def test_ui_manual_subtitle_entry_needs_no_api_key(work_tmp, qapp, monkeypatch):
+    from framevoice.core.subtitle_edit import save_srt_file
+    from framevoice.core.subtitles import Cue
+
+    window, store, _repo = make_window(work_tmp, configure_key=False)
+    assert store.get_api_key() == (None, "none")
+    opened = []
+
+    class FakeManualEditor:
+        def __init__(self, parent, **kwargs):
+            opened.append(kwargs)
+            self.was_saved = True
+            self.saved_count = 2
+
+        def exec(self):
+            cues = [Cue(0, 1000, "手动字幕一"), Cue(1200, 2400, "手动字幕二")]
+            save_srt_file(
+                opened[-1]["srt_path"], cues,
+                txt_path=opened[-1]["txt_path"], create_txt=True,
+            )
+            return 1
+
+        def deleteLater(self):
+            pass
+
+    monkeypatch.setattr(mw, "SubtitleEditorDialog", FakeManualEditor)
+    video = work_tmp / "plain_video.mp4"
+    video.write_bytes(b"ordinary video placeholder")
+    task = UiTask(
+        task_id="manual-task", name=video.name, path=str(video),
+        duration_ms=5000, is_video=True, state="waiting",
+    )
+    window.tasks.append(task)
+    window._attach_card(task)
+    window._refresh_queue_ui()
+    try:
+        card = window.cards[task.task_id]
+        assert card.btn_primary.isVisible() and card.btn_primary.text() == "手动打字幕"
+        window._on_card_action(task.task_id, "manual_edit")
+        assert len(opened) == 1
+        kwargs = opened[0]
+        expected_srt = work_tmp / "out" / "plain_video.srt"
+        assert Path(kwargs["srt_path"]) == expected_srt
+        assert Path(kwargs["txt_path"]) == expected_srt.with_suffix(".txt")
+        assert kwargs["create_txt"] is True and kwargs["sync_txt_default"] is True
+        assert kwargs["media_path"] == str(video)
+        assert task.state == "done" and task.cue_count == 2
+        assert task.outcome is not None and task.outcome.srt_path == str(expected_srt)
+        assert task.outcome.txt_path == str(expected_srt.with_suffix(".txt"))
+        assert expected_srt.is_file() and expected_srt.with_suffix(".txt").is_file()
+        assert card.status_label.property("tone") == "success"
+        assert card.btn_primary.text() == "编辑字幕"
+        assert store.get_api_key() == (None, "none")
+    finally:
+        window.close()
+        window.deleteLater()
+        QTest.qWait(30)

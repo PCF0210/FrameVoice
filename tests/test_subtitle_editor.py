@@ -467,3 +467,57 @@ def test_editor_autosave_draft_and_recover_after_crash(work_tmp, editor_qapp):
         dialog2.close()
         dialog2.deleteLater()
         QTest.qWait(20)
+
+
+def test_editor_manual_new_file_save_and_import_srt(work_tmp, editor_qapp, monkeypatch):
+    srt = work_tmp / "manual_new.srt"
+    txt = work_tmp / "manual_new.txt"
+    assert not srt.exists()
+    dialog = SubtitleEditorDialog(
+        None, srt_path=srt, media_path=work_tmp / "ordinary.mp4",
+        is_video=True, duration_ms=8000, txt_path=txt,
+        create_txt=True, sync_txt_default=True, enable_media=False,
+        draft_dir=work_tmp / "drafts", autosave_interval_ms=60000,
+    )
+    dialog.show()
+    QTest.qWait(30)
+    try:
+        assert dialog.table.rowCount() == 0
+        assert dialog._is_new_file
+        assert "还没有字幕" in dialog.status_label.text()
+        # 空手动字幕不能保存成空文件
+        assert dialog._save() is False and not srt.exists()
+        assert "至少添加" in dialog.status_label.text()
+
+        dialog._seek_to(1200)
+        dialog._add_cue()
+        dialog.text_edit.setPlainText("手动添加的第一条字幕")
+        assert dialog._save() is True
+        assert srt.is_file() and txt.is_file()
+        assert parse_srt(srt.read_text(encoding="utf-8"))[0].text == "手动添加的第一条字幕"
+        assert "手动添加的第一条字幕" in txt.read_text(encoding="utf-8")
+        assert not dialog._is_new_file and not dialog._dirty
+
+        # 导入已有 SRT 替换当前内容，可撤销/重做
+        other = work_tmp / "other.srt"
+        imported_cues = [Cue(0, 900, "导入第一条"), Cue(1000, 2200, "导入第二条")]
+        save_srt_file(other, imported_cues)
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.ask_confirm", lambda *a, **k: True)
+        assert dialog._import_subtitle_path(other) is True
+        assert dialog.cues == imported_cues
+        assert dialog._dirty and dialog.table.rowCount() == 2
+        assert "已导入 2 条字幕" in dialog.status_label.text()
+        dialog._undo()
+        assert len(dialog.cues) == 1 and dialog.cues[0].text == "手动添加的第一条字幕"
+        dialog._redo()
+        assert dialog.cues == imported_cues
+        # 取消导入确认时不改变当前字幕
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.ask_confirm", lambda *a, **k: False)
+        assert dialog._import_subtitle_path(other) is False
+        assert dialog.cues == imported_cues
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)

@@ -584,6 +584,7 @@ class FileCard(QFrame):
     def _emit_action(self, which: str) -> None:
         state = getattr(self._task, "state", "waiting")
         action = {
+            ("waiting", "primary"): "manual_edit",
             ("done", "primary"): "edit_srt",
             ("done", "extra"): "open_srt",
             ("done", "secondary"): "open_folder",
@@ -649,6 +650,7 @@ class FileCard(QFrame):
         completed = int(getattr(task, "completed_chunks", 0) or 0)
         total = int(getattr(task, "total_chunks", 0) or 0)
         if state == "waiting":
+            btn_primary = ("手动打字幕", "outline", True)
             btn_remove_visible = True
         elif state == "analyzing":
             tone = "accent"
