@@ -20,7 +20,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from .security import redact_text
+from ..common.security import redact_text
 
 DEFAULT_ASR_ENDPOINT = "https://api.deepseek.com/v1/tools/asr"
 

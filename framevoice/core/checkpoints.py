@@ -10,9 +10,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable, Sequence
 
-from .config import get_data_dir
+from ..common.config import get_data_dir
+from ..common.security import redact_text
 from .media import Pause
-from .security import redact_text
 
 SCHEMA_VERSION = 1
 JOB_STATUSES = (

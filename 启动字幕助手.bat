@@ -25,7 +25,7 @@ if errorlevel 1 (
     if errorlevel 1 goto fail
 )
 
-"%PYCON%" -c "from framevoice.media import resolve_tools; resolve_tools()" >nul 2>nul
+"%PYCON%" -c "from framevoice.core.media import resolve_tools; resolve_tools()" >nul 2>nul
 if errorlevel 1 (
     echo 提示：尚未找到 FFmpeg / FFprobe。可以在启动后按界面提示安装并配置。
 )

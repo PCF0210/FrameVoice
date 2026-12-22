@@ -10,7 +10,8 @@ import uuid
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-from . import APP_SLUG, constants
+from .. import APP_SLUG
+from . import constants
 from .security import protect_secret, unprotect_secret
 
 
@@ -36,7 +37,7 @@ def get_data_dir() -> Path:
 
         project_fallback = bundle_root() / ".userdata"
     except Exception:
-        project_fallback = Path(__file__).resolve().parents[1] / ".userdata"
+        project_fallback = Path(__file__).resolve().parents[2] / ".userdata"
     candidates.append(project_fallback)
     seen: set[str] = set()
     unique: list[Path] = []
@@ -171,7 +172,7 @@ def _print_status(store: SettingsStore) -> None:
 
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m framevoice.config",
+        prog="python -m framevoice.common.config",
         description="管理帧语的本机 API Key（DPAPI 加密，不写明文）。",
     )
     group = parser.add_mutually_exclusive_group()

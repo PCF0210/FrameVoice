@@ -10,7 +10,8 @@ def bundle_root() -> Path:
     meipass = getattr(sys, "_MEIPASS", None) or os.environ.get("_MEIPASS")
     if meipass:
         return Path(meipass)
-    return Path(__file__).resolve().parents[1]
+    # framevoice/common/paths.py → 上两级才是项目根目录。
+    return Path(__file__).resolve().parents[2]
 
 
 def asset_path(filename: str) -> Path:

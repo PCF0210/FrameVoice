@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Callable
 
-from . import constants
+from ..common import constants
+from ..common.security import redact_text
 from .asr import ASRFailure, request_asr
 from .checkpoints import (
     ArtifactRow,
@@ -43,7 +44,6 @@ from .media import (
     probe_media,
     resolve_tools,
 )
-from .security import redact_text
 from .subtitles import Cue, build_plain_text, build_srt
 from .timeline import TimelineError, get_aligner
 

@@ -4,7 +4,7 @@ import sqlite3
 
 import pytest
 
-from framevoice.checkpoints import (
+from framevoice.core.checkpoints import (
     ArtifactRow,
     CheckpointDatabaseError,
     CheckpointRepository,
@@ -13,8 +13,8 @@ from framevoice.checkpoints import (
     JobRow,
     open_checkpoints,
 )
-from framevoice.media import Pause
-from framevoice.pipeline import PLAN_VERSION
+from framevoice.core.media import Pause
+from framevoice.core.pipeline import PLAN_VERSION
 
 NOW = "2026-12-22T00:00:00.000+00:00"
 

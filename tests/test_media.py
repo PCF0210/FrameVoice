@@ -8,7 +8,7 @@ import wave
 
 import pytest
 
-from framevoice.media import (
+from framevoice.core.media import (
     Chunk,
     MediaError,
     Pause,

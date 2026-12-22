@@ -38,20 +38,21 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN, constants
-from .asr import get_default_endpoint
-from .checkpoints import CheckpointError, CheckpointRepository, open_checkpoints
-from .config import SettingsStore
-from .dialogs import GuideDialog, SettingsDialog, ask_confirm, show_warning
-from .media import MediaError, MediaTools, probe_media, resolve_tools
-from .pipeline import (
+from .. import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN
+from ..common import constants
+from ..common.config import SettingsStore
+from ..common.security import redact_text
+from ..core.asr import get_default_endpoint
+from ..core.checkpoints import CheckpointError, CheckpointRepository, open_checkpoints
+from ..core.media import MediaError, MediaTools, probe_media, resolve_tools
+from ..core.pipeline import (
     JobRequest,
     PipelineCancelled,
     PipelineEvent,
     PipelineOutcome,
     TranscriptionPipeline,
 )
-from .security import redact_text
+from .dialogs import GuideDialog, SettingsDialog, ask_confirm, show_warning
 from .theme import (
     ACCENT,
     ACCENT_2,

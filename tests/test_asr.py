@@ -8,7 +8,7 @@ from email.utils import format_datetime
 
 import pytest
 
-from framevoice.asr import (
+from framevoice.core.asr import (
     ASRFailure,
     ASRResult,
     _http_failure,
@@ -159,7 +159,7 @@ def test_connection_refused_is_not_treated_as_success():
 def test_connection_refused_before_send_is_retryable_not_uncertain(monkeypatch):
     import urllib.error
 
-    import framevoice.asr as asr_module
+    import framevoice.core.asr as asr_module
 
     def boom(*args, **kwargs):
         raise urllib.error.URLError(ConnectionRefusedError("refused by test"))

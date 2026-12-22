@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from framevoice.media import Pause
-from framevoice.subtitles import TextBlock, display_width, unwrap_wrapped_lines
-from framevoice.timeline import (
+from framevoice.core.media import Pause
+from framevoice.core.subtitles import TextBlock, display_width, unwrap_wrapped_lines
+from framevoice.core.timeline import (
     SilenceAwareAligner,
     TimelineError,
     WeightedAligner,

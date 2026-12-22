@@ -26,11 +26,11 @@ def main() -> int:
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from framevoice.config import SettingsStore
-    from framevoice.dialogs import GuideDialog, SettingsDialog
-    from framevoice.main_window import MainWindow, UiTask
-    from framevoice.pipeline import PipelineOutcome
-    from framevoice.theme import apply_application_theme
+    from framevoice.common.config import SettingsStore
+    from framevoice.ui.dialogs import GuideDialog, SettingsDialog
+    from framevoice.ui.main_window import MainWindow, UiTask
+    from framevoice.core.pipeline import PipelineOutcome
+    from framevoice.ui.theme import apply_application_theme
 
     app = QApplication(sys.argv)
     apply_application_theme(app)

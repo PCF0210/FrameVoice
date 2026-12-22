@@ -18,12 +18,12 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN, APP_SLUG, __version__
-from .config import get_data_dir
-from .main_window import MainWindow
-from .paths import asset_path
-from .pipeline import cleanup_orphan_workdirs
-from .security import redact_text
-from .theme import apply_application_theme
+from .common.config import get_data_dir
+from .common.paths import asset_path
+from .common.security import redact_text
+from .core.pipeline import cleanup_orphan_workdirs
+from .ui.main_window import MainWindow
+from .ui.theme import apply_application_theme
 
 
 _WINDOW_ICON_HANDLES: list[int] = []
@@ -133,7 +133,7 @@ def _run_self_check(argv: list[str]) -> int:
         p = asset_path(name)
         checks["asset:" + name] = {"ok": p.is_file(), "path": str(p)}
     try:
-        from .media import resolve_tools
+        from .core.media import resolve_tools
         tools = resolve_tools()
         checks["ffmpeg_resolve"] = {"ok": True, "ffmpeg": tools.ffmpeg, "ffprobe": tools.ffprobe}
         for label, exe in (("ffmpeg_run", tools.ffmpeg), ("ffprobe_run", tools.ffprobe)):
@@ -146,7 +146,7 @@ def _run_self_check(argv: list[str]) -> int:
     except Exception as exc:
         checks["ffmpeg_resolve"] = {"ok": False, "error": redact_text(exc)}
     try:
-        from .security import protect_secret, unprotect_secret
+        from .common.security import protect_secret, unprotect_secret
         canary = "sk-self-check-canary-" + uuid.uuid4().hex
         checks["dpapi"] = {"ok": unprotect_secret(protect_secret(canary)) == canary}
     except Exception as exc:
@@ -164,7 +164,7 @@ def _run_self_check(argv: list[str]) -> int:
     except Exception as exc:
         checks["tempdir"] = {"ok": False, "error": redact_text(exc)}
     try:
-        from .paths import bundle_root
+        from .common.paths import bundle_root
         checks["bundle"] = {
             "ok": True, "frozen": bool(getattr(sys, "frozen", False)),
             "bundle_root": str(bundle_root()),

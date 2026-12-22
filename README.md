@@ -57,7 +57,7 @@ python -m framevoice
 2. 双击 `配置API密钥.bat`，或运行：
 
    ```powershell
-   python -m framevoice.config --save-key
+   python -m framevoice.common.config --save-key
    ```
 
 3. 设置环境变量 `DEEPSEEK_API_KEY`（优先级高于本机保存值）。
@@ -122,18 +122,26 @@ python -m pytest
 ## 项目结构
 
 ```text
-├─ framevoice/                 桌面应用与识别核心
-│  ├─ __main__.py           入口、主题、图标、单实例
-│  ├─ main_window.py        主窗口、任务队列、工作线程
-│  ├─ widgets.py / dialogs.py / theme.py
-│  ├─ asr.py                DeepSeek ASR 请求、响应校验、失败分类
-│  ├─ media.py              FFmpeg 探测、静音检测、分片、WAV 校验
-│  ├─ subtitles.py          分句、换行、SRT/TXT 格式
-│  ├─ timeline.py           加权与静音感知时间轴
-│  ├─ checkpoints.py        SQLite 检查点、attempts、artifacts、恢复
-│  ├─ pipeline.py           单文件流水线、并发、重试、原子落盘
-│  ├─ config.py / security.py 设置与 Windows DPAPI 密钥保护
-│  └─ constants.py / paths.py
+├─ framevoice/              桌面应用包
+│  ├─ __init__.py           应用名称与版本
+│  ├─ __main__.py           入口、单实例、图标与启动清理
+│  ├─ common/               公共基础设施
+│  │  ├─ config.py          设置与 Windows DPAPI 密钥存取
+│  │  ├─ constants.py       扩展名、并发与价格常量
+│  │  ├─ paths.py           源码态 / 冻结态资源路径
+│  │  └─ security.py        DPAPI 与日志脱敏
+│  ├─ core/                 核心识别逻辑
+│  │  ├─ asr.py             DeepSeek ASR 请求、校验与失败分类
+│  │  ├─ media.py           FFmpeg 探测、静音检测、分片与 WAV 校验
+│  │  ├─ subtitles.py       分句、换行、SRT/TXT 格式
+│  │  ├─ timeline.py        加权与静音感知时间轴
+│  │  ├─ checkpoints.py     SQLite 检查点、attempts、artifacts、恢复
+│  │  └─ pipeline.py        单文件流水线、并发、重试、原子落盘
+│  └─ ui/                   桌面界面
+│     ├─ main_window.py     主窗口、任务队列、工作线程
+│     ├─ dialogs.py         设置、使用指南与确认框
+│     ├─ widgets.py         自绘控件、任务卡片与 Toast
+│     └─ theme.py           颜色、字体与 QSS 主题
 ├─ tests/                   自动化测试与本地假 ASR 服务
 ├─ tools/                   评测、预览、打包与烟测工具
 ├─ assets/                  应用图标与第三方许可证

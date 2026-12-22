@@ -3,8 +3,8 @@ from __future__ import annotations
 import base64
 import json
 
-from framevoice.config import AppSettings, SettingsStore, get_data_dir
-from framevoice.security import mask_key, protect_secret, redact_text, unprotect_secret
+from framevoice.common.config import AppSettings, SettingsStore, get_data_dir
+from framevoice.common.security import mask_key, protect_secret, redact_text, unprotect_secret
 
 
 def test_dpapi_roundtrip_and_tamper():
@@ -104,14 +104,14 @@ def test_data_dir_override_and_default(monkeypatch, work_tmp):
 
 
 def test_data_dir_falls_back_when_appdata_is_not_writable(monkeypatch, work_tmp):
-    import framevoice.paths
+    import framevoice.common.paths
 
     blocked = work_tmp / "blocked_file"
     blocked.write_text("not a directory", encoding="utf-8")
     monkeypatch.delenv("FRAMEVOICE_DATA_DIR", raising=False)
     monkeypatch.setenv("APPDATA", str(blocked))
     monkeypatch.setenv("LOCALAPPDATA", str(blocked))
-    monkeypatch.setattr(framevoice.paths, "bundle_root", lambda: work_tmp / "app_root")
+    monkeypatch.setattr(framevoice.common.paths, "bundle_root", lambda: work_tmp / "app_root")
     target = get_data_dir()
     assert target == work_tmp / "app_root" / ".userdata"
     assert target.is_dir()

@@ -11,15 +11,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-import framevoice.main_window as mw
+import framevoice.ui.main_window as mw
 from framevoice.__main__ import _apply_windows_window_icons
-from framevoice.checkpoints import CheckpointRepository
-from framevoice.config import SettingsStore
-from framevoice.main_window import MainWindow
-from framevoice.media import resolve_tools
-from framevoice.paths import asset_path
-from framevoice.pipeline import JobRequest, TranscriptionPipeline
-from framevoice.theme import apply_application_theme
+from framevoice.core.checkpoints import CheckpointRepository
+from framevoice.common.config import SettingsStore
+from framevoice.ui.main_window import MainWindow
+from framevoice.core.media import resolve_tools
+from framevoice.common.paths import asset_path
+from framevoice.core.pipeline import JobRequest, TranscriptionPipeline
+from framevoice.ui.theme import apply_application_theme
 from tests.test_pipeline import _success_response, ensure_sample_video
 
 

@@ -18,7 +18,7 @@ if str(ROOT) not in sys.path:
 
 
 def main() -> int:
-    from framevoice.media import resolve_tools
+    from framevoice.core.media import resolve_tools
 
     try:
         import PyInstaller  # noqa: F401

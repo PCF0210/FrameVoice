@@ -106,7 +106,7 @@ def _find_tool(name: str, explicit: str | None, env_name: str) -> str | None:
 def _bundled_tool(name: str) -> str | None:
     """打包态的 assets/bin 内随包程序（不依赖系统 PATH）。"""
     try:
-        from .paths import asset_path
+        from ..common.paths import asset_path
 
         candidate = asset_path("bin") / (name + (".exe" if os.name == "nt" else ""))
         if candidate.is_file():

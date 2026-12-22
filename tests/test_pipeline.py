@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from framevoice.checkpoints import CheckpointRepository
-from framevoice.media import resolve_tools
-from framevoice.pipeline import (
+from framevoice.core.checkpoints import CheckpointRepository
+from framevoice.core.media import resolve_tools
+from framevoice.core.pipeline import (
     JobRequest,
     PipelineEvent,
     TranscriptionPipeline,

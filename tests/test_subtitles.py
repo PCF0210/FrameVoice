@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from framevoice.subtitles import (
+from framevoice.core.subtitles import (
     Cue,
     build_plain_text,
     build_srt,

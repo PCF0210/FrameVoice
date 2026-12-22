@@ -17,8 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import APP_NAME, constants
-from .config import SettingsStore
+from .. import APP_NAME
+from ..common import constants
+from ..common.config import SettingsStore
 from .widgets import Stepper
 
 

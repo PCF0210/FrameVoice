@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import constants
+from ..common import constants
 from .theme import (
     ACCENT,
     ACCENT_2,
