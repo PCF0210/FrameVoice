@@ -37,6 +37,7 @@ from .media import (
     MediaCancelled,
     MediaError,
     MediaTools,
+    analyze_energy_envelope,
     detect_silences,
     extract_chunk_wav,
     pauses_for_chunk,
@@ -704,6 +705,18 @@ class TranscriptionPipeline:
         config = job.config
         try:
             aligner = get_aligner(job.aligner_name)
+            energy = None
+            if job.aligner_name == "silence_aware":
+                try:
+                    energy = analyze_energy_envelope(
+                        job.source_path,
+                        self.tools,
+                        timeout=max(120.0, job.audio_duration_ms / 1000.0 * 2.0),
+                        cancel_event=cancel,
+                    )
+                except Exception:
+                    # 轻量增强失败时退回原有停顿 + 权重对齐，不影响成稿。
+                    energy = None
             cues: list[Cue] = []
             for c in chunks:
                 if c.status != "done":
@@ -715,6 +728,7 @@ class TranscriptionPipeline:
                 cues.extend(aligner.align(
                     text, chunk_start_ms=c.start_ms, chunk_end_ms=end_ms,
                     pauses=c.pauses, max_line_chars=int(config.get("max_line_chars", 16)),
+                    energy=energy,
                 ))
             srt_text = build_srt(cues)
             txt_text = build_plain_text([c.text or "" for c in chunks])

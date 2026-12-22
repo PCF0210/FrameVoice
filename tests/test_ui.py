@@ -47,7 +47,7 @@ def make_window(work_tmp, *, configure_key: bool = True) -> tuple[MainWindow, Se
     return window, store, repo
 
 
-def wait_until(app, predicate, timeout=60.0):
+def wait_until(app, predicate, timeout=120.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         QTest.qWait(40)
@@ -96,7 +96,7 @@ def test_ui_basic_add_run_success_and_state(work_tmp, asr_server, qapp, monkeypa
         assert window._processing is True
         assert window.start_button.text() == "停止识别"
         assert not window.drop_zone.isEnabled() and not window.options_card.isEnabled()
-        assert wait_until(qapp, lambda: not window._processing, 60), "worker did not finish"
+        assert wait_until(qapp, lambda: not window._processing, 120), "worker did not finish"
         assert task.state == "done", f"{task.state} {task.error}"
         assert task.cue_count > 0
         assert Path(task.outcome.srt_path).is_file()

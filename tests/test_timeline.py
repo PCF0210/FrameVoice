@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from framevoice.core.media import Pause
+from framevoice.core.media import EnergyEnvelope, Pause
 from framevoice.core.subtitles import TextBlock, display_width, unwrap_wrapped_lines
 from framevoice.core.timeline import (
     SilenceAwareAligner,
@@ -93,6 +93,24 @@ def test_silence_aware_falls_back_to_weighted_when_no_pauses():
     a = SilenceAwareAligner().align(text, chunk_start_ms=0, chunk_end_ms=9000, pauses=[])
     b = WeightedAligner().align(text, chunk_start_ms=0, chunk_end_ms=9000)
     assert a == b
+
+
+def test_silence_aware_snaps_boundaries_to_energy_valleys_without_hard_pauses():
+    levels = [-18.0] * 500
+    for frame in (125, 260, 380):
+        levels[frame] = -45.0
+    energy = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    blocks = [TextBlock("第一句", 10), TextBlock("第二句", 10), TextBlock("第三句", 10), TextBlock("第四句", 10)]
+    weighted = WeightedAligner().align_blocks(blocks, chunk_start_ms=0, chunk_end_ms=10000)
+    assert [c.end_ms for c in weighted[:-1]] == [2500, 5000, 7500]
+    snapped = SilenceAwareAligner().align_blocks(
+        blocks, chunk_start_ms=0, chunk_end_ms=10000, pauses=[], energy=energy,
+    )
+    assert [c.end_ms for c in snapped[:-1]] == [2510, 5210, 7610]
+    assert [(c.start_ms, c.end_ms) for c in snapped] == [
+        (0, 2510), (2510, 5210), (5210, 7610), (7610, 10000),
+    ]
+    assert [c.text for c in snapped] == [b.text for b in blocks]
 
 
 def test_silence_aware_falls_back_when_fragmented_noise():

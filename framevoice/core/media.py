@@ -8,9 +8,11 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 import wave
+from array import array
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
@@ -88,6 +90,22 @@ class ExtractedChunk:
     path: Path
     wav: WavInfo
     adjusted_end: bool
+
+
+@dataclass(frozen=True)
+class EnergyEnvelope:
+    """低采样率音频能量包络；db 为每帧 RMS 电平（dBFS）。"""
+
+    frame_ms: int
+    db: tuple[float, ...]
+
+
+@dataclass(frozen=True)
+class EnergyValley:
+    """能量局部低谷：通常对应换气、词间停顿或弱读边界。"""
+
+    time_ms: int
+    db: float
 
 
 def _find_tool(name: str, explicit: str | None, env_name: str) -> str | None:
@@ -358,6 +376,92 @@ def detect_silences(
     return normalize_pauses(
         [(int(round(s)), int(round(e))) for s, e in raw], duration_ms
     )
+
+
+def analyze_energy_envelope(
+    path: str | os.PathLike,
+    tools: MediaTools | None = None,
+    *,
+    sample_rate: int = 8000,
+    frame_ms: int = 20,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> EnergyEnvelope:
+    """用 FFmpeg 解码低采样率 PCM 并计算短时 RMS 能量包络（纯轻量 CPU 计算）。"""
+    if sample_rate <= 0 or frame_ms <= 0:
+        raise ValueError("sample_rate / frame_ms 必须为正数")
+    tools = tools or resolve_tools()
+    args = [
+        tools.ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-i", str(path),
+        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate),
+        "-f", "s16le", "-",
+    ]
+    code, stdout, stderr = _run_capture(args, timeout=timeout, cancel_event=cancel_event)
+    if code != 0:
+        raise MediaError("音频能量分析失败：" + _last_meaningful_line(_decode(stderr)))
+    usable = len(stdout) // 2 * 2
+    if usable <= 0:
+        raise MediaError("音频能量分析没有得到采样数据")
+    samples = array("h")
+    samples.frombytes(stdout[:usable])
+    if sys.byteorder != "little":
+        samples.byteswap()
+    frame_samples = max(1, int(sample_rate * frame_ms / 1000))
+    levels: list[float] = []
+    total = len(samples)
+    for offset in range(0, total, frame_samples):
+        frame = samples[offset : offset + frame_samples]
+        if not frame:
+            break
+        rms = math.sqrt(math.fsum(float(v) * v for v in frame) / len(frame))
+        levels.append(20.0 * math.log10(max(rms, 1.0) / 32768.0))
+    return EnergyEnvelope(frame_ms=int(frame_ms), db=tuple(levels))
+
+
+def energy_valleys(
+    energy: EnergyEnvelope | None,
+    start_ms: int,
+    end_ms: int,
+    *,
+    min_drop_db: float = 6.0,
+    window_ms: int = 140,
+    min_sep_ms: int = 90,
+) -> tuple[EnergyValley, ...]:
+    """从能量包络中找出明显的局部低谷（换气 / 弱停顿候选边界）。"""
+    if energy is None or energy.frame_ms <= 0 or len(energy.db) < 5:
+        return ()
+    frame = energy.frame_ms
+    levels = energy.db
+    n = len(levels)
+    win = max(2, int(round(window_ms / frame)))
+    first = max(2, int(start_ms // frame))
+    last = min(n - 3, int(math.ceil(end_ms / frame)) - 1)
+    if last < first:
+        return ()
+    candidates: list[EnergyValley] = []
+    for i in range(first, last + 1):
+        center = levels[i]
+        if center > levels[i - 1] + 1e-6 or center > levels[i + 1] + 1e-6:
+            continue
+        left_peak = max(levels[max(0, i - win) : i])
+        right_peak = max(levels[i + 1 : min(n, i + win + 1)])
+        drop = min(left_peak, right_peak) - center
+        if drop < min_drop_db:
+            continue
+        time_ms = i * frame + frame // 2
+        if start_ms + 60 <= time_ms <= end_ms - 60:
+            candidates.append(EnergyValley(time_ms, center))
+    if not candidates:
+        return ()
+    # 合并过近的候选，保留能量更低的那个
+    filtered: list[EnergyValley] = []
+    for item in candidates:
+        if filtered and item.time_ms - filtered[-1].time_ms < min_sep_ms:
+            if item.db < filtered[-1].db:
+                filtered[-1] = item
+        else:
+            filtered.append(item)
+    return tuple(filtered)
 
 
 def plan_chunks(

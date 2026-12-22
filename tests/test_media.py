@@ -10,9 +10,12 @@ import pytest
 
 from framevoice.core.media import (
     Chunk,
+    EnergyEnvelope,
     MediaError,
     Pause,
+    analyze_energy_envelope,
     detect_silences,
+    energy_valleys,
     extract_chunk_wav,
     inspect_wav,
     normalize_pauses,
@@ -131,6 +134,43 @@ def test_detect_silences_probe_and_extract_on_real_ffmpeg(work_tmp):
         assert extracted.wav.size_bytes <= 8 * 1024 * 1024
         expected = chunk.end_ms - chunk.start_ms
         assert abs(extracted.wav.duration_ms - expected) <= max(120, round(expected * 0.02))
+
+
+def test_analyze_energy_envelope_finds_real_soft_dip(work_tmp):
+    tools = resolve_tools()
+    wav = work_tmp / "soft_dip.wav"
+    rate = 16000
+    total_ms = 4000
+    samples = array.array("h")
+    for i in range(int(rate * total_ms / 1000)):
+        t = i * 1000.0 / rate
+        amplitude = 0.025 if 1900 <= t < 2050 else 0.25
+        samples.append(int(amplitude * 32767 * math.sin(2 * math.pi * 220 * i / rate)))
+    with wave.open(str(wav), "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(samples.tobytes())
+    env = analyze_energy_envelope(wav, tools, frame_ms=20)
+    assert env.frame_ms == 20
+    assert 190 <= len(env.db) <= 205
+    valleys = energy_valleys(env, 0, total_ms)
+    assert valleys
+    assert any(abs(v.time_ms - 1980) <= 80 for v in valleys)
+    # 低谷确实比正常语音段明显更弱
+    dip_frame = min(range(len(env.db)), key=lambda i: abs((i * 20 + 10) - 1980))
+    assert env.db[dip_frame] < env.db[dip_frame - 25] - 12
+
+
+def test_energy_valleys_synthetic_levels():
+    levels = [-18.0] * 500
+    for frame in (125, 260, 380):
+        levels[frame] = -45.0
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    valleys = energy_valleys(env, 0, 10000)
+    assert [v.time_ms for v in valleys] == [2510, 5210, 7610]
+    assert energy_valleys(None, 0, 10000) == ()
+    assert energy_valleys(env, 0, 30) == ()
 
 
 def test_probe_reports_audio_video_mismatch_and_no_audio(work_tmp):

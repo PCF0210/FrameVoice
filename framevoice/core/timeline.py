@@ -11,7 +11,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
-from .media import Pause, normalize_pauses
+from .media import EnergyEnvelope, EnergyValley, Pause, energy_valleys, normalize_pauses
 from .subtitles import Cue, TextBlock, layout_text_blocks, unwrap_wrapped_lines
 
 
@@ -65,6 +65,10 @@ def _voiced_before(speech: Sequence[tuple[int, int]], t_ms: int) -> float:
     return max(0.0, total)
 
 
+def _strictly_voiced(speech: Sequence[tuple[int, int]], t_ms: int) -> bool:
+    return any(s + 1 < t_ms < e - 1 for s, e in speech)
+
+
 class TimelineAligner:
     name = "base"
     version = 1
@@ -78,6 +82,7 @@ class TimelineAligner:
         pauses: Iterable[Pause | tuple[int | float, int | float]] = (),
         max_line_chars: int = 16,
         max_lines: int = 2,
+        energy: EnergyEnvelope | None = None,
     ) -> list[Cue]:
         blocks = layout_text_blocks(text, max_line_chars, max_lines)
         return self.align_blocks(
@@ -85,6 +90,7 @@ class TimelineAligner:
             chunk_start_ms=chunk_start_ms,
             chunk_end_ms=chunk_end_ms,
             pauses=pauses,
+            energy=energy,
         )
 
     def align_blocks(
@@ -94,6 +100,7 @@ class TimelineAligner:
         chunk_start_ms: int,
         chunk_end_ms: int,
         pauses: Iterable[Pause | tuple[int | float, int | float]] = (),
+        energy: EnergyEnvelope | None = None,
     ) -> list[Cue]:
         raise NotImplementedError
 
@@ -111,6 +118,7 @@ class WeightedAligner(TimelineAligner):
         chunk_start_ms: int,
         chunk_end_ms: int,
         pauses: Iterable[Pause | tuple[int | float, int | float]] = (),
+        energy: EnergyEnvelope | None = None,
     ) -> list[Cue]:
         if not blocks:
             return []
@@ -164,6 +172,7 @@ class SilenceAwareAligner(TimelineAligner):
         pauses: Iterable[Pause | tuple[int | float, int | float]] = (),
         max_line_chars: int = 16,
         max_lines: int = 2,
+        energy: EnergyEnvelope | None = None,
     ) -> list[Cue]:
         """文本合并成一条后若横跨 ≥1 秒的停顿，就按标点拆细后重新对齐。
 
@@ -176,12 +185,20 @@ class SilenceAwareAligner(TimelineAligner):
         long_pauses = [p for p in clipped if p.end_ms - p.start_ms >= self.split_long_pause_ms]
         if not blocks or not long_pauses:
             return self.align_blocks(
-                blocks, chunk_start_ms=chunk_start_ms, chunk_end_ms=chunk_end_ms, pauses=pauses_list
+                blocks,
+                chunk_start_ms=chunk_start_ms,
+                chunk_end_ms=chunk_end_ms,
+                pauses=pauses_list,
+                energy=energy,
             )
         cues: list[Cue] = []
         for _ in range(self.max_refinement_passes):
             cues = self.align_blocks(
-                blocks, chunk_start_ms=chunk_start_ms, chunk_end_ms=chunk_end_ms, pauses=pauses_list
+                blocks,
+                chunk_start_ms=chunk_start_ms,
+                chunk_end_ms=chunk_end_ms,
+                pauses=pauses_list,
+                energy=energy,
             )
             bad = {
                 i for i, cue in enumerate(cues)
@@ -213,6 +230,7 @@ class SilenceAwareAligner(TimelineAligner):
         chunk_start_ms: int,
         chunk_end_ms: int,
         pauses: Iterable[Pause | tuple[int | float, int | float]] = (),
+        energy: EnergyEnvelope | None = None,
     ) -> list[Cue]:
         if not blocks:
             return []
@@ -227,7 +245,8 @@ class SilenceAwareAligner(TimelineAligner):
             )
 
         clipped = _clip_pauses(pauses_list, chunk_start_ms, chunk_end_ms)
-        if not clipped:
+        valleys = energy_valleys(energy, chunk_start_ms, chunk_end_ms)
+        if not clipped and not valleys:
             return fallback()
         speech = _speech_intervals(chunk_start_ms, chunk_end_ms, clipped)
         if not speech:
@@ -251,6 +270,9 @@ class SilenceAwareAligner(TimelineAligner):
         tolerance = min(self.snap_max_ms, max(self.snap_min_ms, int(round(total_voiced * self.snap_ratio))))
         weights = [max(0.01, float(b.weight)) for b in blocks]
         total_w = sum(weights)
+        avg_duration = total_voiced / max(1, n)
+        energy_tolerance = min(350, max(140, int(round(avg_duration * 0.22))))
+        energy_min_gap = max(20, min(80, int(round(avg_duration * 0.08))))
 
         cues: list[Cue] = []
         cur_start = speech_start
@@ -293,6 +315,29 @@ class SilenceAwareAligner(TimelineAligner):
                 anchor = min(float(total_voiced), max(target, prev_anchor + 1.0))
                 end_time = _time_at_voiced_offset(speech, anchor)
                 next_start = end_time
+                # 轻量增强：优先把预测边界吸附到真实音频中的能量低谷（换气 / 弱停顿）。
+                if valleys:
+                    remaining = n - 1 - i
+                    best_valley: EnergyValley | None = None
+                    best_dist = energy_tolerance + 1e-6
+                    predicted = end_time
+                    for valley in valleys:
+                        t = valley.time_ms
+                        if t <= cur_start + energy_min_gap or speech_end - t < remaining:
+                            continue
+                        if not _strictly_voiced(speech, t):
+                            continue
+                        v_anchor = _voiced_before(speech, t)
+                        if v_anchor <= prev_anchor + 1e-6:
+                            continue
+                        dist = abs(t - predicted)
+                        if dist < best_dist:
+                            best_dist = dist
+                            best_valley = valley
+                    if best_valley is not None:
+                        end_time = best_valley.time_ms
+                        next_start = end_time
+                        anchor = _voiced_before(speech, end_time)
             if end_time <= cur_start or next_start >= speech_end or next_start < end_time:
                 # 极端/噪声输入不强行硬凑，直接退回可靠基线。
                 return fallback()
