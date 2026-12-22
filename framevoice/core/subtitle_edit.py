@@ -182,6 +182,32 @@ def split_cue(cue: Cue, at_ms: int) -> tuple[Cue, Cue]:
     return Cue(cue.start_ms, at_ms, left), Cue(at_ms, cue.end_ms, right)
 
 
+def split_cue_at_text(
+    cue: Cue, text_index: int, at_ms: int | None = None
+) -> tuple[Cue, Cue]:
+    """在文本光标位置把字幕拆成两条；未指定播放位置时按两侧可见字数比例分配时间。"""
+    if cue.end_ms - cue.start_ms < 2:
+        raise SubtitleEditError("该条字幕时间范围太短，无法拆分")
+    raw = str(cue.text)
+    cut = max(0, min(len(raw), int(text_index)))
+    left = raw[:cut].rstrip()
+    right = raw[cut:].lstrip()
+    if not left or not right:
+        raise SubtitleEditError("请在需要分裂的文字中间按 Enter；Shift+Enter 可换行")
+    if at_ms is None:
+        left_count = len("".join(left.split()))
+        right_count = len("".join(right.split()))
+        total = left_count + right_count
+        ratio = left_count / float(total) if total else 0.5
+        boundary = cue.start_ms + int(round((cue.end_ms - cue.start_ms) * ratio))
+        boundary = max(cue.start_ms + 1, min(cue.end_ms - 1, boundary))
+    else:
+        boundary = int(at_ms)
+        if not (cue.start_ms < boundary < cue.end_ms):
+            raise SubtitleEditError("拆分时间必须位于当前字幕的开始与结束之间")
+    return Cue(cue.start_ms, boundary, left), Cue(boundary, cue.end_ms, right)
+
+
 def merge_cues(first: Cue, second: Cue) -> Cue:
     """合并相邻两条字幕，时间取首条开始到次条结束。"""
     if first.end_ms <= first.start_ms or second.end_ms <= second.start_ms:

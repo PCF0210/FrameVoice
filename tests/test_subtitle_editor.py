@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QPoint, Qt
+from PySide6.QtGui import QTextCursor
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -176,6 +177,87 @@ def test_editor_timeline_and_row_selection_stay_synchronized(work_tmp, editor_qa
         assert dialog.btn_split.isEnabled()
         dialog._seek_to(5000)
         assert not dialog.btn_split.isEnabled()
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_enter_in_text_box_splits_cue_at_cursor(work_tmp, editor_qapp):
+    cues = [Cue(0, 4000, "今天天气不错，我们出去走走吧。")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        dialog._select_row(0)
+        # 播放头在所选字幕内部：按播放头时刻分割
+        dialog._seek_to(3000)
+        cursor = dialog.text_edit.textCursor()
+        cursor.setPosition(cues[0].text.index("我们"))
+        dialog.text_edit.setTextCursor(cursor)
+        dialog.text_edit.setFocus()
+        QTest.qWait(10)
+        QTest.keyClick(dialog.text_edit, Qt.Key.Key_Return)
+        assert len(dialog.cues) == 2
+        assert dialog.cues == [
+            Cue(0, 3000, "今天天气不错，"),
+            Cue(3000, 4000, "我们出去走走吧。"),
+        ]
+        # 自动选中新拆出的后一条字幕，光标停在开头，方便继续编辑
+        assert dialog._selected_index() == 1
+        assert dialog.text_edit.toPlainText() == "我们出去走走吧。"
+        assert dialog.text_edit.textCursor().position() == 0
+        assert dialog._dirty and dialog._undo_stack
+        assert "已按 Enter 拆分" in dialog.status_label.text()
+
+        # Shift+Enter 仍然是普通换行，不再继续拆分
+        cursor = dialog.text_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        dialog.text_edit.setTextCursor(cursor)
+        QTest.keyClick(
+            dialog.text_edit, Qt.Key.Key_Return, Qt.KeyboardModifier.ShiftModifier
+        )
+        assert len(dialog.cues) == 2
+        assert "\n" in dialog.text_edit.toPlainText()
+        assert dialog.cues[1].text == dialog.text_edit.toPlainText()
+
+        # 光标在文本末尾时按 Enter 不产生空字幕，并提示正确用法
+        dialog._select_row(0)
+        dialog._seek_to(1000)
+        cursor = dialog.text_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.End)
+        dialog.text_edit.setTextCursor(cursor)
+        QTest.keyClick(dialog.text_edit, Qt.Key.Key_Return)
+        assert len(dialog.cues) == 2
+        assert "无法拆分" in dialog.status_label.text()
+        # 撤销回到拆分前状态
+        dialog._undo()  # 撤销 Shift+Enter 换行
+        dialog._undo()  # 撤销 Enter 拆分
+        assert dialog.cues[0].text == cues[0].text
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_enter_without_playhead_inside_uses_text_ratio(work_tmp, editor_qapp):
+    cues = [Cue(0, 4000, "abcd efgh")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        dialog._select_row(0)
+        dialog._seek_to(0)  # 不在字幕内部 -> 使用文字比例
+        cursor = dialog.text_edit.textCursor()
+        cursor.setPosition(5)
+        dialog.text_edit.setTextCursor(cursor)
+        QTest.keyClick(dialog.text_edit, Qt.Key.Key_Return)
+        assert [(c.start_ms, c.end_ms, c.text) for c in dialog.cues] == [
+            (0, 2000, "abcd"),
+            (2000, 4000, "efgh"),
+        ]
+        assert dialog._selected_index() == 1
+        assert "文字比例估算" in dialog.status_label.text()
     finally:
         dialog._saved_cues = tuple(dialog.cues)
         dialog._dirty = False

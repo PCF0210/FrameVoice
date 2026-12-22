@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -50,6 +50,7 @@ from ..core.subtitle_edit import (
     parse_timecode,
     save_srt_file,
     split_cue,
+    split_cue_at_text,
 )
 from ..core.subtitles import Cue, format_srt_time
 from .dialogs import ask_confirm
@@ -58,6 +59,22 @@ from .dialogs import ask_confirm
 def _short_text(text: str, limit: int = 60) -> str:
     compact = " ".join(str(text).split())
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+class CueTextEdit(QPlainTextEdit):
+    """字幕文本编辑框：Enter 拆分为下一条字幕，Shift+Enter 插入换行。"""
+
+    splitRequested = Signal(int)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if event.key() in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if event.modifiers() & Qt.KeyboardModifier.ShiftModifier:
+                super().keyPressEvent(event)
+            else:
+                self.splitRequested.emit(self.textCursor().position())
+                event.accept()
+            return
+        super().keyPressEvent(event)
 
 
 class SubtitleTimelineWidget(QWidget):
@@ -525,16 +542,17 @@ class SubtitleEditorDialog(QDialog):
         self.table.cellClicked.connect(self._on_table_cell_clicked)
         lay.addWidget(self.table, 1)
 
-        self.text_label = QLabel("选中字幕文本（支持多行，下方修改会实时同步到列表）")
+        self.text_label = QLabel("选中字幕文本（Enter 在光标处拆分，Shift+Enter 换行）")
         self.text_label.setObjectName("editorHint")
         lay.addWidget(self.text_label)
-        self.text_edit = QPlainTextEdit()
+        self.text_edit = CueTextEdit()
         self.text_edit.setObjectName("cueTextEdit")
         self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
         self.text_edit.setMinimumHeight(104)
         self.text_edit.setMaximumHeight(170)
         self.text_edit.setUndoRedoEnabled(False)
         self.text_edit.textChanged.connect(self._on_text_changed)
+        self.text_edit.splitRequested.connect(self._split_current_cue_at_cursor)
         lay.addWidget(self.text_edit)
         hint = QLabel("提示：双击“开始 / 结束”单元格可修改时间码；格式 HH:MM:SS,mmm。")
         hint.setObjectName("editorHint")
@@ -895,6 +913,43 @@ class SubtitleEditorDialog(QDialog):
         self._update_dirty_state()
         self._refresh_table(selected=row)
         self._set_status(f"已在 {format_timecode(self._position_ms)} 拆分第 {row + 1} 条字幕", tone="warn")
+
+    @staticmethod
+    def _qt_position_to_python(text: str, qt_position: int) -> int:
+        """QPlainTextEdit 光标位置按 UTF-16 计数，转换为 Python 字符串下标。"""
+        pos = max(0, int(qt_position))
+        raw = text.encode("utf-16-le")[: pos * 2]
+        return len(raw.decode("utf-16-le", errors="ignore"))
+
+    def _split_current_cue_at_cursor(self, qt_position: int) -> bool:
+        """编辑框按下 Enter：按文字光标拆分当前字幕并生成相邻时间段。"""
+        row = self._selected_index()
+        if not (0 <= row < len(self.cues)):
+            return False
+        cue = self.cues[row]
+        text = self.text_edit.toPlainText()
+        index = self._qt_position_to_python(text, qt_position)
+        at_ms = self._position_ms if cue.start_ms < self._position_ms < cue.end_ms else None
+        try:
+            left, right = split_cue_at_text(cue, index, at_ms)
+        except SubtitleEditError as exc:
+            self._set_status(f"无法拆分：{exc}", tone="danger")
+            return False
+        self._record_undo()
+        self.cues[row : row + 1] = [left, right]
+        self._update_dirty_state()
+        self._refresh_table(selected=row + 1)
+        self._seek_to(right.start_ms)
+        self.text_edit.setFocus()
+        cursor = self.text_edit.textCursor()
+        cursor.movePosition(QTextCursor.MoveOperation.Start)
+        self.text_edit.setTextCursor(cursor)
+        source = "播放位置" if at_ms is not None else "文字比例估算"
+        self._set_status(
+            f"已按 Enter 拆分为第 {row + 1}、{row + 2} 条字幕（时间边界 {format_timecode(right.start_ms)}，{source}）",
+            tone="warn",
+        )
+        return True
 
     def _merge_with_next(self) -> None:
         row = self._selected_index()

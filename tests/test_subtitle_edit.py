@@ -13,6 +13,7 @@ from framevoice.core.subtitle_edit import (
     render_srt,
     save_srt_file,
     split_cue,
+    split_cue_at_text,
     validate_cues,
 )
 from framevoice.core.subtitles import Cue, build_srt
@@ -76,6 +77,30 @@ def test_split_cue_by_time_ratio():
         split_cue(Cue(0, 1000, "字"), 500)
     with pytest.raises(SubtitleEditError):
         split_cue(Cue(0, 1000, ""), 500)
+
+
+def test_split_cue_at_text_cursor_position():
+    cue = Cue(0, 4000, "今天天气不错，我们出去走走吧。")
+    cut = cue.text.index("我们")
+    left, right = split_cue_at_text(cue, cut, 3000)
+    assert left == Cue(0, 3000, "今天天气不错，")
+    assert right == Cue(3000, 4000, "我们出去走走吧。")
+    # 没有播放位置时按两侧可见字符数量比例估算时间
+    left2, right2 = split_cue_at_text(Cue(0, 4000, "abcd efgh"), 5)
+    assert (left2.start_ms, left2.end_ms, left2.text) == (0, 2000, "abcd")
+    assert (right2.start_ms, right2.end_ms, right2.text) == (2000, 4000, "efgh")
+    # 已有换行时在内部拆分仍保留两侧多行文本
+    multi = Cue(0, 3000, "第一行\n第二行")
+    left3, right3 = split_cue_at_text(multi, multi.text.index("第二行"), 1500)
+    assert left3.text == "第一行" and right3.text == "第二行"
+    with pytest.raises(SubtitleEditError):
+        split_cue_at_text(cue, 0, 1000)
+    with pytest.raises(SubtitleEditError):
+        split_cue_at_text(cue, len(cue.text), 1000)
+    with pytest.raises(SubtitleEditError):
+        split_cue_at_text(cue, cut, 0)
+    with pytest.raises(SubtitleEditError):
+        split_cue_at_text(Cue(0, 1, "ab"), 1)
 
 
 def test_merge_cues_mixed_language_spacing():
