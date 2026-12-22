@@ -57,7 +57,7 @@ def test_smoke_no_key_does_not_write_report(work_tmp):
     report_dir = work_tmp / "reports"
     env = dict(os.environ)
     env.pop("DEEPSEEK_API_KEY", None)
-    env["SHENGJI_DATA_DIR"] = str(work_tmp / "data")
+    env["FRAMEVOICE_DATA_DIR"] = str(work_tmp / "data")
     proc = subprocess.run(
         [
             sys.executable, str(root / "tools" / "asr_smoke.py"),

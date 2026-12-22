@@ -2,7 +2,7 @@
 setlocal
 chcp 65001 >nul
 cd /d "%~dp0"
-set "SHENGJI_DATA_DIR=%~dp0.userdata"
+set "FRAMEVOICE_DATA_DIR=%~dp0.userdata"
 
 set "PYCON=python"
 set "PYW=pythonw"
@@ -25,12 +25,12 @@ if errorlevel 1 (
     if errorlevel 1 goto fail
 )
 
-"%PYCON%" -c "from shengji.media import resolve_tools; resolve_tools()" >nul 2>nul
+"%PYCON%" -c "from framevoice.media import resolve_tools; resolve_tools()" >nul 2>nul
 if errorlevel 1 (
     echo 提示：尚未找到 FFmpeg / FFprobe。可以在启动后按界面提示安装并配置。
 )
 
-start "" "%PYW%" -m shengji
+start "" "%PYW%" -m framevoice
 exit /b 0
 
 :fail

@@ -17,12 +17,12 @@ from .security import protect_secret, unprotect_secret
 def get_data_dir() -> Path:
     """用户数据目录。
 
-    顺序：显式 SHENGJI_DATA_DIR → %APPDATA%\\ShengjiSubtitle →
-    %LOCALAPPDATA%\\ShengjiSubtitle → 项目内 .userdata（便携兜底）。
+    顺序：显式 FRAMEVOICE_DATA_DIR → %APPDATA%\\FrameVoice →
+    %LOCALAPPDATA%\\FrameVoice → 项目内 .userdata（便携兜底）。
     有些受限环境不允许创建 %APPDATA% 下的目录；此时自动回退到可写位置，
     避免配置保存直接 PermissionError。密文仍是 DPAPI，不受目录切换影响。
     """
-    override = os.environ.get("SHENGJI_DATA_DIR", "").strip()
+    override = os.environ.get("FRAMEVOICE_DATA_DIR", "").strip()
     if override:
         return Path(override).expanduser().resolve()
     candidates: list[Path] = []
@@ -171,7 +171,7 @@ def _print_status(store: SettingsStore) -> None:
 
 def cli_main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="python -m shengji.config",
+        prog="python -m framevoice.config",
         description="管理帧语的本机 API Key（DPAPI 加密，不写明文）。",
     )
     group = parser.add_mutually_exclusive_group()

@@ -11,9 +11,9 @@ ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from shengji.checkpoints import CheckpointRepository  # noqa: E402
-from shengji.media import resolve_tools  # noqa: E402
-from shengji.pipeline import TranscriptionPipeline  # noqa: E402
+from framevoice.checkpoints import CheckpointRepository  # noqa: E402
+from framevoice.media import resolve_tools  # noqa: E402
+from framevoice.pipeline import TranscriptionPipeline  # noqa: E402
 
 
 def main() -> int:

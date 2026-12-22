@@ -2,9 +2,9 @@ from __future__ import annotations
 
 import pytest
 
-from shengji.media import Pause
-from shengji.subtitles import TextBlock, display_width, unwrap_wrapped_lines
-from shengji.timeline import (
+from framevoice.media import Pause
+from framevoice.subtitles import TextBlock, display_width, unwrap_wrapped_lines
+from framevoice.timeline import (
     SilenceAwareAligner,
     TimelineError,
     WeightedAligner,

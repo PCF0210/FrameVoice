@@ -8,7 +8,7 @@ import wave
 
 import pytest
 
-from shengji.media import (
+from framevoice.media import (
     Chunk,
     MediaError,
     Pause,

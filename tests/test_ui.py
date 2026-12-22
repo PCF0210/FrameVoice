@@ -11,15 +11,15 @@ from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QLabel
 
-import shengji.main_window as mw
-from shengji.__main__ import _apply_windows_window_icons
-from shengji.checkpoints import CheckpointRepository
-from shengji.config import SettingsStore
-from shengji.main_window import MainWindow
-from shengji.media import resolve_tools
-from shengji.paths import asset_path
-from shengji.pipeline import JobRequest, TranscriptionPipeline
-from shengji.theme import apply_application_theme
+import framevoice.main_window as mw
+from framevoice.__main__ import _apply_windows_window_icons
+from framevoice.checkpoints import CheckpointRepository
+from framevoice.config import SettingsStore
+from framevoice.main_window import MainWindow
+from framevoice.media import resolve_tools
+from framevoice.paths import asset_path
+from framevoice.pipeline import JobRequest, TranscriptionPipeline
+from framevoice.theme import apply_application_theme
 from tests.test_pipeline import _success_response, ensure_sample_video
 
 
@@ -57,7 +57,7 @@ def wait_until(app, predicate, timeout=60.0):
 
 
 def test_ui_basic_add_run_success_and_state(work_tmp, asr_server, qapp, monkeypatch):
-    monkeypatch.setenv("SHENGJI_ASR_ENDPOINT", asr_server["url"])
+    monkeypatch.setenv("FRAMEVOICE_ASR_ENDPOINT", asr_server["url"])
     warnings: list[str] = []
     monkeypatch.setattr(mw, "show_warning", lambda *args, **kwargs: warnings.append(str(args[1:])))
     asr_server["handler"] = _success_response

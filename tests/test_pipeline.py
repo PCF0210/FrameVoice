@@ -14,9 +14,9 @@ from pathlib import Path
 
 import pytest
 
-from shengji.checkpoints import CheckpointRepository
-from shengji.media import resolve_tools
-from shengji.pipeline import (
+from framevoice.checkpoints import CheckpointRepository
+from framevoice.media import resolve_tools
+from framevoice.pipeline import (
     JobRequest,
     PipelineEvent,
     TranscriptionPipeline,
@@ -98,7 +98,7 @@ def _wav_info_from_request(req: dict) -> dict:
     return info
 
 
-def _success_response(req: dict, text: str = "大家好，这里是声迹字幕测试。今天天气不错！"):
+def _success_response(req: dict, text: str = "大家好，这里是帧语字幕测试。今天天气不错！"):
     info = _wav_info_from_request(req)
     return 200, {
         "request_id": "req-fake-pipeline",
@@ -159,9 +159,9 @@ def test_end_to_end_success_srt_txt_validation_and_cleanup(work_tmp, asr_server)
     srt = srt_path.read_text(encoding="utf-8")
     assert srt.count(" --> ") == outcome.cue_count
     assert srt.startswith("1\n00:00:")
-    assert "大家好，这里是声迹字幕测试。" in srt
+    assert "大家好，这里是帧语字幕测试。" in srt
     assert "\n\n2\n" in srt
-    assert "声迹字幕测试" in txt_path.read_text(encoding="utf-8")
+    assert "帧语字幕测试" in txt_path.read_text(encoding="utf-8")
     # 每条 time 在音频范围内
     for m in re.finditer(r"(\d\d):(\d\d):(\d\d),(\d{3}) --> (\d\d):(\d\d):(\d\d),(\d{3})", srt):
         vals = [int(x) for x in m.groups()]
@@ -290,7 +290,7 @@ def test_file_created_after_prepare_is_not_overwritten(work_tmp, asr_server):
     assert Path(outcome.srt_path).is_file() and Path(outcome.txt_path).is_file()
     assert Path(outcome.srt_path).name == "sample_27s (2).srt"
     assert Path(outcome.txt_path).name == "sample_27s (2).txt"
-    assert "声迹字幕测试" in Path(outcome.srt_path).read_text(encoding="utf-8")
+    assert "帧语字幕测试" in Path(outcome.srt_path).read_text(encoding="utf-8")
 
 
 def test_cancel_after_first_chunk_preserves_checkpoint_and_resumes_pending_only(work_tmp, asr_server):

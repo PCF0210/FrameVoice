@@ -2,11 +2,11 @@
 """阶段 0：DeepSeek ASR 真实接口最小烟测。
 
 用法：
-    python -m shengji.config --save-key     # 先在本机用 DPAPI 保存 Key（推荐）
+    python -m framevoice.config --save-key     # 先在本机用 DPAPI 保存 Key（推荐）
     python tools/asr_smoke.py               # 运行真实烟测并写脱敏报告
 
 没有可用 API Key 时不会发送任何请求，也不会生成“通过”的报告。
-SHENGJI_ASR_ENDPOINT 可指向本地测试服务；报告会明确标注为非真实烟测。
+FRAMEVOICE_ASR_ENDPOINT 可指向本地测试服务；报告会明确标注为非真实烟测。
 """
 
 from __future__ import annotations
@@ -33,16 +33,16 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from shengji import __version__
-from shengji.asr import (  # noqa: E402
+from framevoice import __version__
+from framevoice.asr import (  # noqa: E402
     ASRFailure,
     ASRResult,
     DEFAULT_ASR_ENDPOINT,
     get_default_endpoint,
     request_asr,
 )
-from shengji.config import SettingsStore  # noqa: E402
-from shengji.security import redact_text  # noqa: E402
+from framevoice.config import SettingsStore  # noqa: E402
+from framevoice.security import redact_text  # noqa: E402
 
 SMOKE_VERSION = "0.1.0"
 DEFAULT_AUDIO = ROOT / "var" / "smoke" / "smoke_en.wav"
@@ -504,7 +504,7 @@ def main(argv: list[str] | None = None) -> int:
     if not api_key:
         print(
             "没有找到可用的 DeepSeek API Key。\n"
-            "  推荐：python -m shengji.config --save-key  （隐藏输入，Windows DPAPI 加密保存）\n"
+            "  推荐：python -m framevoice.config --save-key  （隐藏输入，Windows DPAPI 加密保存）\n"
             "  或：在当前环境设置 DEEPSEEK_API_KEY。\n"
             "未发送任何请求，未生成烟测报告。",
             file=sys.stderr,

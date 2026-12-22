@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from shengji.subtitles import (
+from framevoice.subtitles import (
     Cue,
     build_plain_text,
     build_srt,

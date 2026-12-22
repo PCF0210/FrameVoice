@@ -5,7 +5,7 @@ import random
 
 import pytest
 
-from shengji.subtitles import Cue as SCue, build_srt
+from framevoice.subtitles import Cue as SCue, build_srt
 from tools.evaluate_timeline import (
     Cue,
     EvaluationError,

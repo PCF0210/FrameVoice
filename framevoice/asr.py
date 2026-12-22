@@ -26,8 +26,8 @@ DEFAULT_ASR_ENDPOINT = "https://api.deepseek.com/v1/tools/asr"
 
 
 def get_default_endpoint() -> str:
-    """默认官方地址；SHENGJI_ASR_ENDPOINT 仅供本地测试 / 代理使用。"""
-    return os.environ.get("SHENGJI_ASR_ENDPOINT", "").strip() or DEFAULT_ASR_ENDPOINT
+    """默认官方地址；FRAMEVOICE_ASR_ENDPOINT 仅供本地测试 / 代理使用。"""
+    return os.environ.get("FRAMEVOICE_ASR_ENDPOINT", "").strip() or DEFAULT_ASR_ENDPOINT
 
 
 @dataclass(frozen=True)

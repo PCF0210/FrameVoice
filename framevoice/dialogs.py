@@ -284,8 +284,8 @@ class GuideDialog(QDialog):
             (
                 "⑤  隐私、临时文件与卸载",
                 "视频画面和完整视频不会上传，只有切出的音频片段会发送给 DeepSeek 识别。临时 WAV 在结束、失败或取消后清理；"
-                "设置、密钥密文和未完成任务记录优先保存在 %APPDATA%\\ShengjiSubtitle\\；若该位置不可写，"
-                "会回退到 %LOCALAPPDATA%\\ShengjiSubtitle\\ 或项目内 .userdata（两个启动脚本使用它）。"
+                "设置、密钥密文和未完成任务记录优先保存在 %APPDATA%\\FrameVoice\\；若该位置不可写，"
+                "会回退到 %LOCALAPPDATA%\\FrameVoice\\ 或项目内 .userdata（两个启动脚本使用它）。"
                 "删除 / 卸载程序默认不会删除这些用户数据，可以按需自行清理。",
             ),
         ]

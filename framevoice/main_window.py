@@ -611,7 +611,7 @@ class MainWindow(QMainWindow):
             show_warning(
                 self, "缺少 FFmpeg",
                 f"{self._tools_error}\n\n请安装 FFmpeg（包含 ffprobe）并重新打开{APP_NAME}；"
-                "或设置环境变量 SHENGJI_FFMPEG / SHENGJI_FFPROBE 指向程序位置。",
+                "或设置环境变量 FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE 指向程序位置。",
             )
             return False
 

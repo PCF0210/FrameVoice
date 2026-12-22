@@ -50,8 +50,8 @@ from .timeline import TimelineError, get_aligner
 PLAN_VERSION = "media-plan-v1"
 DEFAULT_ALIGNER = "silence_aware"
 MAX_AUTO_ATTEMPTS = 4
-WORKDIR_PREFIX = "ShengjiSubtitle-"
-WORKDIR_MARKER = ".shengji-workdir"
+WORKDIR_PREFIX = "FrameVoice-"
+WORKDIR_MARKER = ".framevoice-workdir"
 
 
 class PipelineError(Exception):
@@ -438,7 +438,7 @@ class TranscriptionPipeline:
         )
         running: dict = {}
         try:
-            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="shengji-asr") as executor:
+            with ThreadPoolExecutor(max_workers=worker_count, thread_name_prefix="framevoice-asr") as executor:
                 while pending or running:
                     if cancel.is_set():
                         aborted = True

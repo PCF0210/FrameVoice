@@ -119,10 +119,10 @@ def _bundled_tool(name: str) -> str | None:
 def resolve_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> MediaTools:
     exe = ".exe" if os.name == "nt" else ""
     # 优先级：显式参数 / 环境变量（不存在会报错）→ 随包 assets/bin → PATH。
-    ff = _find_tool("ffmpeg", ffmpeg, "SHENGJI_FFMPEG") if (ffmpeg or os.environ.get("SHENGJI_FFMPEG")) else None
-    fp = _find_tool("ffprobe", ffprobe, "SHENGJI_FFPROBE") if (ffprobe or os.environ.get("SHENGJI_FFPROBE")) else None
-    ff = ff or _bundled_tool("ffmpeg") or _find_tool("ffmpeg", None, "SHENGJI_FFMPEG")
-    fp = fp or _bundled_tool("ffprobe") or _find_tool("ffprobe", None, "SHENGJI_FFPROBE")
+    ff = _find_tool("ffmpeg", ffmpeg, "FRAMEVOICE_FFMPEG") if (ffmpeg or os.environ.get("FRAMEVOICE_FFMPEG")) else None
+    fp = _find_tool("ffprobe", ffprobe, "FRAMEVOICE_FFPROBE") if (ffprobe or os.environ.get("FRAMEVOICE_FFPROBE")) else None
+    ff = ff or _bundled_tool("ffmpeg") or _find_tool("ffmpeg", None, "FRAMEVOICE_FFMPEG")
+    fp = fp or _bundled_tool("ffprobe") or _find_tool("ffprobe", None, "FRAMEVOICE_FFPROBE")
     if ff and not fp:
         sibling = Path(ff).with_name("ffprobe" + exe)
         if sibling.is_file():
@@ -135,7 +135,7 @@ def resolve_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> Medi
         missing = " / ".join(x for x, y in (("FFmpeg", ff), ("FFprobe", fp)) if not y)
         raise ToolNotFoundError(
             f"未找到 {missing}。请安装 FFmpeg（包含 ffprobe）并加入 PATH，"
-            "或设置 SHENGJI_FFMPEG / SHENGJI_FFPROBE 指向可执行文件。"
+            "或设置 FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE 指向可执行文件。"
         )
     return MediaTools(ffmpeg=ff, ffprobe=fp)
 

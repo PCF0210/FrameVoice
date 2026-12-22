@@ -10,7 +10,7 @@ from ctypes import wintypes
 from functools import lru_cache
 
 _TOKEN_PREFIX = "dpapi:"
-_ENTROPY = b"shengji-subtitle-studio:v1"
+_ENTROPY = b"framevoice-subtitle-studio:v1"
 _CRYPTPROTECT_UI_FORBIDDEN = 0x01
 
 

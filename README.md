@@ -36,7 +36,7 @@
 
 - Windows 10 / 11 x64
 - Python 3.10+（开发环境为 Python 3.12）
-- FFmpeg 与 FFprobe 在 `PATH` 中，或用 `SHENGJI_FFMPEG` / `SHENGJI_FFPROBE` 指定路径
+- FFmpeg 与 FFprobe 在 `PATH` 中，或用 `FRAMEVOICE_FFMPEG` / `FRAMEVOICE_FFPROBE` 指定路径
 
 ### 安装与启动
 
@@ -44,7 +44,7 @@
 python -m venv .venv
 .venv\Scripts\activate
 python -m pip install -r requirements.txt
-python -m shengji
+python -m framevoice
 ```
 
 也可以双击 `启动字幕助手.bat`。脚本会优先使用项目中的 `.venv`，缺少 PySide6 时会尝试安装依赖。
@@ -57,7 +57,7 @@ python -m shengji
 2. 双击 `配置API密钥.bat`，或运行：
 
    ```powershell
-   python -m shengji.config --save-key
+   python -m framevoice.config --save-key
    ```
 
 3. 设置环境变量 `DEEPSEEK_API_KEY`（优先级高于本机保存值）。
@@ -122,7 +122,7 @@ python -m pytest
 ## 项目结构
 
 ```text
-├─ shengji/                 桌面应用与识别核心
+├─ framevoice/                 桌面应用与识别核心
 │  ├─ __main__.py           入口、主题、图标、单实例
 │  ├─ main_window.py        主窗口、任务队列、工作线程
 │  ├─ widgets.py / dialogs.py / theme.py
@@ -143,14 +143,14 @@ python -m pytest
 └─ requirements.txt / requirements-dev.txt
 ```
 
-说明：内部 Python 包名 `shengji`、环境变量前缀 `SHENGJI_` 与数据目录名 `ShengjiSubtitle` 为兼容已有配置而保留；产品对外名称是 **帧语 · FrameVoice**。
+内部 Python 包名、应用标识、环境变量前缀、数据目录名与产品名称统一使用 **帧语 · FrameVoice / `framevoice`**。
 
 ## 隐私与本地数据
 
 - 只有切出的音频片段会发送给 DeepSeek，视频画面、完整视频与源文件名不会上传；上传文件名固定为 `chunk_0001.wav` 这类通用名称。
 - API Key 使用 Windows DPAPI 加密后保存在本机设置文件中，日志与报错经过脱敏。
 - 临时 WAV 位于系统临时目录，正常结束、失败或取消后即删除；崩溃遗留由下次启动清理。
-- 本地数据目录按顺序选择：`SHENGJI_DATA_DIR` → `%APPDATA%\ShengjiSubtitle` → `%LOCALAPPDATA%\ShengjiSubtitle` → 项目内 `.userdata`。
+- 本地数据目录按顺序选择：`FRAMEVOICE_DATA_DIR` → `%APPDATA%\FrameVoice` → `%LOCALAPPDATA%\FrameVoice` → 项目内 `.userdata`。
 - `.userdata/`、`var/`、`.venv/`、`build/`、`dist/`、`release/` 等本地目录均被 `.gitignore` 忽略，不应提交到仓库。
 - 任何能使用当前 Windows 会话的人或程序仍可能使用已保存的密钥，请不要分享 `settings.json`。
 

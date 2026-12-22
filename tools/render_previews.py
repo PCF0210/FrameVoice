@@ -17,20 +17,20 @@ def main() -> int:
     preview_data = ROOT / "var" / "preview_ui_data"
     if preview_data.exists():
         shutil.rmtree(preview_data, ignore_errors=True)
-    os.environ["SHENGJI_DATA_DIR"] = str(preview_data)
+    os.environ["FRAMEVOICE_DATA_DIR"] = str(preview_data)
     os.environ.pop("DEEPSEEK_API_KEY", None)
-    os.environ.pop("SHENGJI_ASR_ENDPOINT", None)
+    os.environ.pop("FRAMEVOICE_ASR_ENDPOINT", None)
 
     from PySide6.QtCore import Qt
     from PySide6.QtGui import QImage
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 
-    from shengji.config import SettingsStore
-    from shengji.dialogs import GuideDialog, SettingsDialog
-    from shengji.main_window import MainWindow, UiTask
-    from shengji.pipeline import PipelineOutcome
-    from shengji.theme import apply_application_theme
+    from framevoice.config import SettingsStore
+    from framevoice.dialogs import GuideDialog, SettingsDialog
+    from framevoice.main_window import MainWindow, UiTask
+    from framevoice.pipeline import PipelineOutcome
+    from framevoice.theme import apply_application_theme
 
     app = QApplication(sys.argv)
     apply_application_theme(app)
