@@ -16,8 +16,8 @@ from framevoice.core.translation import TranslationCache
 
 def test_fvproj_roundtrip_persists_cues_style_cache_alignment_and_metadata(work_tmp):
     cache = TranslationCache()
-    cache.put("第一句", "First line", "en", "deepseek-chat")
-    cache.put("First line", "第一句", "zh-CN", "deepseek-chat")
+    cache.put("第一句", "First line", "en", "deepseek-flash")
+    cache.put("First line", "第一句", "zh-CN", "deepseek-flash")
     snapshot = ProjectSnapshot(
         cues=(Cue(0, 1500, "第一句"), Cue(1800, 3600, "First line")),
         title="演示项目",
@@ -36,8 +36,8 @@ def test_fvproj_roundtrip_persists_cues_style_cache_alignment_and_metadata(work_
     assert loaded.word_alignment == snapshot.word_alignment
     assert loaded.metadata == {"srt_path": "demo.srt", "max_line_chars": 18}
     restored_cache = TranslationCache(loaded.translation_cache)
-    assert restored_cache.get("第一句", "en", "deepseek-chat") == "First line"
-    assert restored_cache.get("First line", "zh-CN", "deepseek-chat") == "第一句"
+    assert restored_cache.get("第一句", "en", "deepseek-flash") == "First line"
+    assert restored_cache.get("First line", "zh-CN", "deepseek-flash") == "第一句"
 
     # 同一项目可事务更新；旧字幕和缓存不会残留。
     updated = ProjectSnapshot(
@@ -63,7 +63,7 @@ def test_fvproj_rejects_missing_or_corrupt_files(work_tmp):
 
 def test_editor_draft_v2_keeps_cache_style_and_alignment_for_recovery(work_tmp):
     cache = TranslationCache()
-    cache.put("hello", "你好", "zh-CN", "deepseek-chat")
+    cache.put("hello", "你好", "zh-CN", "deepseek-flash")
     alignment = {"format": "framevoice-word-alignment-v1", "cues": []}
     drafts = work_tmp / "drafts"
     srt = work_tmp / "demo.srt"
@@ -76,4 +76,4 @@ def test_editor_draft_v2_keeps_cache_style_and_alignment_for_recovery(work_tmp):
     assert restored is not None
     assert restored.preview_style_id == "short_video"
     assert restored.word_alignment == alignment
-    assert TranslationCache(restored.translation_cache).get("hello", "zh-CN", "deepseek-chat") == "你好"
+    assert TranslationCache(restored.translation_cache).get("hello", "zh-CN", "deepseek-flash") == "你好"

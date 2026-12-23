@@ -948,7 +948,8 @@ def test_editor_word_alignment_export_and_burn_wiring(work_tmp, editor_qapp, mon
         QTest.qWait(20)
 
 
-def test_subtitle_tool_dialogs_collect_options(work_tmp, editor_qapp):
+def test_subtitle_tool_dialogs_collect_options(work_tmp, editor_qapp, monkeypatch):
+    monkeypatch.delenv("FRAMEVOICE_TRANSLATION_MODEL", raising=False)
     from framevoice.ui.subtitle_tools_dialog import BurnSubtitleDialog, TranslateDialog
 
     source = work_tmp / "movie.mp4"
@@ -968,13 +969,17 @@ def test_subtitle_tool_dialogs_collect_options(work_tmp, editor_qapp):
 
     translate = TranslateDialog(None, has_selection=True)
     try:
+        assert translate.model_combo.currentData() == "deepseek-flash"
+        assert [translate.model_combo.itemData(i) for i in range(translate.model_combo.count())][:2] == ["deepseek-flash", "deepseek-v4-pro"]
         translate.language_combo.setCurrentIndex(translate.language_combo.findData("ja"))
+        translate.model_combo.setCurrentIndex(translate.model_combo.findData("deepseek-v4-pro"))
         translate.scope_combo.setCurrentIndex(translate.scope_combo.findData(True))
         translate.bilingual_check.setChecked(True)
         translate._confirm()
         options = translate.options()
         assert options is not None
         assert (options.target_language, options.mode, options.selected_only) == ("ja", "bilingual", True)
+        assert options.model == "deepseek-v4-pro"
     finally:
         translate.deleteLater()
 
@@ -1125,7 +1130,7 @@ def test_editor_saves_and_reopens_fvproj_with_style_cache_and_alignment(work_tmp
     restored = None
     try:
         dialog.preview_style_combo.setCurrentIndex(dialog.preview_style_combo.findData("cinema"))
-        dialog._translation_cache.put("第一句", "First line", "en", "deepseek-chat")
+        dialog._translation_cache.put("第一句", "First line", "en", "deepseek-flash")
         alignment = {"format": "framevoice-word-alignment-v1", "cues": [{"index": 1, "words": []}]}
         dialog._last_word_alignment_payload = alignment
         project = work_tmp / "saved.fvproj"
@@ -1146,7 +1151,7 @@ def test_editor_saves_and_reopens_fvproj_with_style_cache_and_alignment(work_tmp
         assert restored._preview_style_id == "cinema"
         assert restored.preview_style_combo.currentData() == "cinema"
         assert restored._preview_overlay.style_id == "cinema"
-        assert restored._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+        assert restored._translation_cache.get("第一句", "en", "deepseek-flash") == "First line"
         assert restored._last_word_alignment_payload == alignment
         assert not restored._dirty
     finally:
@@ -1221,7 +1226,7 @@ def test_editor_background_translation_persists_partial_cache_before_failure(wor
 
         def partial_failure(source, **kwargs):
             cache = kwargs["cache"]
-            cache.put(source[0].text, "First line", "en", "deepseek-chat")
+            cache.put(source[0].text, "First line", "en", "deepseek-flash")
             kwargs["on_cache_update"](cache)
             raise TranslationError("second batch failed")
 
@@ -1232,7 +1237,7 @@ def test_editor_background_translation_persists_partial_cache_before_failure(wor
         wait_editor_task(dialog)
         assert [c.text for c in dialog.cues] == ["第一句", "第二句"]  # 失败批次不修改字幕
         assert "已完成批次已缓存" in dialog.status_label.text()
-        assert dialog._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+        assert dialog._translation_cache.get("第一句", "en", "deepseek-flash") == "First line"
         assert len(load_project_snapshot(project).translation_cache) == 1
 
         # 即使草稿被清理，本地翻译缓存 sidecar 仍能在重新打开 SRT 时恢复。
@@ -1244,7 +1249,7 @@ def test_editor_background_translation_persists_partial_cache_before_failure(wor
             enable_media=False, draft_dir=dialog.draft_dir, draft_restore=False,
         )
         try:
-            assert reopened._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+            assert reopened._translation_cache.get("第一句", "en", "deepseek-flash") == "First line"
         finally:
             reopened._saved_cues = tuple(reopened.cues)
             reopened._dirty = False
@@ -1255,8 +1260,8 @@ def test_editor_background_translation_persists_partial_cache_before_failure(wor
 
         def resumed(source, **kwargs):
             cache = kwargs["cache"]
-            seen_cache["first"] = cache.get("第一句", "en", "deepseek-chat")
-            seen_cache["second"] = cache.get("第二句", "en", "deepseek-chat")
+            seen_cache["first"] = cache.get("第一句", "en", "deepseek-flash")
+            seen_cache["second"] = cache.get("第二句", "en", "deepseek-flash")
             return [SubtitleCue(c.start_ms, c.end_ms, "[EN] " + c.text) for c in source]
 
         monkeypatch.setattr("framevoice.ui.subtitle_editor.translate_cues", resumed)

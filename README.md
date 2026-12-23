@@ -164,7 +164,7 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 | 返回内容 | `request_id`、`text`、`duration_ms`，不含词级时间戳 |
 | 并发 | 默认 4，可设置 1–20；只影响同时上传的片段数 |
 
-接口细节、价格与账单以 DeepSeek 官方为准。界面金额按配置的刊例价估算，不代表最终账单。
+模型列表、接口细节、价格与账单以 [DeepSeek 首次调用 API](https://api-docs.deepseek.com/zh-cn/) 和官方文档为准。界面金额按配置的刊例价估算，不代表最终账单。
 
 ### 失败、重试与断点续传
 
@@ -216,10 +216,12 @@ Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/win
 ### 数据发送范围
 
 - **语音识别**：只上传 FFmpeg 切出的 WAV 音频片段，不上传视频画面、完整视频或源文件名；上传文件名固定为 `chunk_0001.wav` 这类通用名称。
-- **字幕翻译**：只有在用户主动确认翻译后才发送所选字幕文字；不会上传视频或音频。默认使用 OpenAI 兼容 Chat Completions 接口：
-  - 地址：`https://api.deepseek.com/chat/completions`
-  - 模型：`deepseek-chat`
-  - 可通过 `FRAMEVOICE_TRANSLATION_ENDPOINT` 和 `FRAMEVOICE_TRANSLATION_MODEL` 覆盖。
+- **字幕翻译**：只有在用户主动确认翻译后才发送所选字幕文字；不会上传视频或音频。默认使用 DeepSeek 的 OpenAI 兼容接口：
+  - Base URL：`https://api.deepseek.com`
+  - 请求路径：`/chat/completions`（完整地址 `https://api.deepseek.com/chat/completions`）
+  - 默认模型：`deepseek-flash`（当前对应 DeepSeek-V4.1-Flash-1214）
+  - 可选模型：`deepseek-v4-pro`；翻译弹窗中可直接切换
+  - 可通过 `FRAMEVOICE_TRANSLATION_ENDPOINT` 和 `FRAMEVOICE_TRANSLATION_MODEL` 覆盖地址与模型。
 - 翻译请求消耗 API 额度；失败后不会自动重试，避免在结果不确定时重复计费。
 
 ### API Key 与本地文件
@@ -239,7 +241,7 @@ Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/win
 | `FRAMEVOICE_DATA_DIR` | 指定本机用户数据目录 |
 | `FRAMEVOICE_FFMPEG` / `FRAMEVOICE_FFPROBE` | 指定 FFmpeg / FFprobe 路径 |
 | `FRAMEVOICE_ASR_ENDPOINT` | 覆盖 ASR 地址，主要用于本地测试或代理 |
-| `FRAMEVOICE_TRANSLATION_ENDPOINT` | 覆盖兼容 Chat Completions 的翻译地址 |
+| `FRAMEVOICE_TRANSLATION_ENDPOINT` | 覆盖 OpenAI 兼容翻译接口的完整请求地址 |
 | `FRAMEVOICE_TRANSLATION_MODEL` | 覆盖翻译模型名称 |
 
 ## 开发、测试与构建

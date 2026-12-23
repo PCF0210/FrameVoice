@@ -20,7 +20,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.subtitle_formats import STYLE_BY_ID, STYLE_TEMPLATES
-from ..core.translation import TARGET_LANGUAGES
+from ..core.translation import TARGET_LANGUAGES, TRANSLATION_MODELS, get_translation_model
 from ..common.i18n import tr
 
 
@@ -150,6 +150,7 @@ class TranslateOptions:
     target_language: str
     mode: str
     selected_only: bool
+    model: str = ""
 
 
 class TranslateDialog(QDialog):
@@ -179,6 +180,22 @@ class TranslateDialog(QDialog):
         for key, label, _name in TARGET_LANGUAGES:
             self.language_combo.addItem(tr(label, english_labels.get(key, label)), key)
         form.addRow(tr("目标语言", "Target language"), self.language_combo)
+        self.model_combo = QComboBox()
+        self.model_combo.setObjectName("exportCombo")
+        current_model = get_translation_model()
+        for model_id, label in TRANSLATION_MODELS:
+            display = tr(label, "deepseek-flash (default)") if model_id == "deepseek-flash" else label
+            self.model_combo.addItem(display, model_id)
+        if self.model_combo.findData(current_model) < 0:
+            self.model_combo.addItem(
+                tr("自定义：{model}", "Custom: {model}", model=current_model), current_model,
+            )
+        self.model_combo.setCurrentIndex(self.model_combo.findData(current_model))
+        self.model_combo.setToolTip(tr(
+            "deepseek-flash 适合快速、低成本翻译；deepseek-v4-pro 适合更复杂的文本。可用 FRAMEVOICE_TRANSLATION_MODEL 覆盖。",
+            "deepseek-flash is suited to fast, lower-cost translation; deepseek-v4-pro handles more complex text. Override with FRAMEVOICE_TRANSLATION_MODEL.",
+        ))
+        form.addRow(tr("翻译模型", "Translation model"), self.model_combo)
         self.scope_combo = QComboBox()
         self.scope_combo.setObjectName("exportCombo")
         self.scope_combo.addItem(tr("全部字幕", "All subtitles"), False)
@@ -216,6 +233,7 @@ class TranslateDialog(QDialog):
             target_language=str(self.language_combo.currentData()),
             mode="bilingual" if self.bilingual_check.isChecked() else "replace",
             selected_only=bool(self.scope_combo.currentData()),
+            model=str(self.model_combo.currentData() or get_translation_model()),
         )
         self.accept()
 

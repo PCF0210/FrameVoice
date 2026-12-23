@@ -3427,7 +3427,7 @@ class SubtitleEditorDialog(QDialog):
 
             translated = translate_cues(
                 source_cues, target_language=options.target_language, api_key=key,
-                mode=options.mode, progress=progress, cache=worker_cache,
+                mode=options.mode, model=options.model or None, progress=progress, cache=worker_cache,
                 on_cache_update=cache_changed, cancel_event=cancel_event,
             )
             if len(translated) != len(rows):

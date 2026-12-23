@@ -1,4 +1,4 @@
-"""字幕翻译：通过 OpenAI 兼容的 Chat Completions 接口批量翻译并对齐回原时间轴。"""
+"""字幕翻译：通过 OpenAI 兼容对话接口批量翻译并对齐回原时间轴。"""
 
 from __future__ import annotations
 
@@ -17,7 +17,11 @@ from ..common.i18n import tr
 from .subtitles import Cue
 
 DEFAULT_TRANSLATION_ENDPOINT = "https://api.deepseek.com/chat/completions"
-DEFAULT_TRANSLATION_MODEL = "deepseek-chat"
+DEFAULT_TRANSLATION_MODEL = "deepseek-flash"
+TRANSLATION_MODELS: tuple[tuple[str, str], ...] = (
+    ("deepseek-flash", "DeepSeek Flash（默认）"),
+    ("deepseek-v4-pro", "DeepSeek V4 Pro"),
+)
 
 # (界面/调用使用的稳定标识, 界面标签, 提供给模型的英文语言名)
 TARGET_LANGUAGES: tuple[tuple[str, str, str], ...] = (

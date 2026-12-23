@@ -7,9 +7,13 @@ import pytest
 
 from framevoice.core.subtitles import Cue
 from framevoice.core.translation import (
+    DEFAULT_TRANSLATION_ENDPOINT,
+    DEFAULT_TRANSLATION_MODEL,
+    TRANSLATION_MODELS,
     TranslationCache,
     TranslationCancelled,
     TranslationError,
+    get_translation_model,
     request_translations,
     translate_cues,
 )
@@ -104,6 +108,16 @@ def test_translation_validates_target_and_key_without_requests(asr_server):
     with pytest.raises(TranslationError, match="API Key"):
         request_translations(["hello"], target_language="en", api_key="  ", endpoint=asr_server["url"])
     assert not asr_server["requests"]
+
+
+def test_current_deepseek_models_and_defaults(monkeypatch):
+    monkeypatch.delenv("FRAMEVOICE_TRANSLATION_MODEL", raising=False)
+    assert DEFAULT_TRANSLATION_MODEL == "deepseek-flash"
+    assert get_translation_model() == "deepseek-flash"
+    assert DEFAULT_TRANSLATION_ENDPOINT == "https://api.deepseek.com/chat/completions"
+    assert [model_id for model_id, _label in TRANSLATION_MODELS] == ["deepseek-flash", "deepseek-v4-pro"]
+    monkeypatch.setenv("FRAMEVOICE_TRANSLATION_MODEL", "deepseek-v4-pro")
+    assert get_translation_model() == "deepseek-v4-pro"
 
 
 def test_translation_cache_deduplicates_and_only_requests_missing_text(asr_server):
