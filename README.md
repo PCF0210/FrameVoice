@@ -2,31 +2,46 @@
   <img src="assets/app.png" alt="帧语 FrameVoice" width="112">
   <h1>帧语 · FrameVoice</h1>
   <p><strong>Windows 语音识别字幕软件与字幕工作台</strong></p>
-  <p>语音识别 → 字幕排版 → 时间轴校对 → 翻译 / 对齐 → 剪辑 / 烧录</p>
+  <p>语音识别 → 时间轴对齐 → 字幕校对 → 翻译 / 逐词对齐 → 剪辑 / 烧录</p>
 </div>
 
-帧语专为 Windows 桌面场景设计。它用 FFmpeg 在本机完成媒体分析、停顿检测与波形处理，再调用 DeepSeek 语音识别生成带近似时间轴的 SRT 字幕和 TXT 文稿；随后可以在内置编辑台中继续校对文字、拖动时间边界、实时预览画面字幕、翻译、导入多格式字幕、剪辑视频或烧录硬字幕。
+帧语面向 Windows 桌面字幕制作场景，整个工作流都在一个应用内完成：用 FFmpeg 在本机完成媒体探测、停顿检测、波形分析与切片，调用 DeepSeek 语音识别生成带近似时间轴的 SRT 字幕和 TXT 文稿，再进入内置编辑台校对文字、拖动时间边界、实时预览画面字幕、翻译、导入多格式字幕、剪辑视频或烧录硬字幕。
 
-> 语音识别与翻译属于外部 API 能力，需要用户自己的 API Key；其余编辑、搜索、项目、波形、剪辑和烧录功能均在本机运行。
+> 语音识别与翻译是外部 API 能力，需要自备 API Key；其余编辑、搜索、项目、波形、剪辑与烧录功能均在本机运行。
 
 ![帧语主界面预览（演示数据）](docs/screenshot-queue.png)
 
-> 界面截图中的文件名、进度和金额为演示数据，不是真实识别结果。
+> 截图中的文件名、进度与金额均为演示数据，不是真实识别结果。
 
-## 核心能力
+## 目录
+
+- [功能总览](#功能总览)
+- [界面预览](#界面预览)
+- [快速开始](#快速开始)
+- [编辑台与工作流](#编辑台与工作流)
+- [字幕格式与时间轴](#字幕格式与时间轴)
+- [DeepSeek 语音识别](#deepseek-语音识别)
+- [性能与可靠性](#性能与可靠性)
+- [隐私与本地数据](#隐私与本地数据)
+- [开发、测试与构建](#开发测试与构建)
+- [已知限制](#已知限制)
+- [English Overview](#english-overview)
+- [许可证与第三方组件](#许可证与第三方组件)
+
+## 功能总览
 
 | 模块 | 能力 |
 | --- | --- |
 | **语音识别与队列** | 拖放或批量导入视频 / 音频；停顿感知分片；DeepSeek ASR 并发识别；断点续传；取消、失败、部分完成与待确认状态。 |
 | **字幕编辑台** | 分区式命令栏、虚拟化字幕表格、可拖动上下分割、上下文批量操作、增量撤销 / 重做、查找替换、草稿自动恢复和最近项目。 |
-| **预览与时间轴** | 播放原视频 / 音频；在画面上实时叠加当前字幕；四套 ASS 样式和安全区参考线；真实峰值 / RMS 波形、语音活动带、1×–256× 缩放和边界拖动。 |
-| **质量检查** | 检查过短 / 过长、阅读速度、空文本、重叠、行宽、行数及行首标点；结果按条缓存；`F8` / `Shift+F8` 问题导航；一键修复并可撤销。 |
+| **预览与时间轴** | 播放原视频 / 音频；在画面上实时叠加当前字幕；四套 ASS 样式与标题安全区参考线；真实峰值 / RMS 波形、语音活动带、1×–256× 缩放和边界拖动。 |
+| **质量检查** | 检查时长、阅读速度、空文本、时间重叠、行宽、行数及行首标点；结果按条缓存；`F8` / `Shift+F8` 问题导航；一键修复并可撤销。 |
 | **格式与样式** | 导入和导出 SRT、WebVTT、ASS、SSA、LRC、JSON；ASS/SSA 提供经典白字、短视频黄字、电影柔和白字、简约细边四套模板。 |
-| **翻译与双语** | 英语、简中、繁中、日语、韩语、法语、德语、西班牙语、俄语；全部或选中字幕；替换或保留原文生成双语字幕；批次缓存、去重与断点续译。 |
+| **翻译与双语** | 英语、简中、繁中、日语、韩语、法语、德语、西班牙语、俄语；全部或选中字幕；替换原文或保留原文生成双语字幕；批次缓存、去重与断点续译。 |
 | **项目与恢复** | 单文件 SQLite `.fvproj` 保存字幕、样式、译文缓存、逐词对齐和关联路径；普通 SRT 模式另有草稿与本地翻译缓存。 |
 | **视频工具** | 后台片段剪辑、区间删除并拼接、精确重编码 / 快速流复制、字幕时间重映射；后台硬字幕烧录、实时进度与取消；逐词近似对齐 JSON。 |
 | **界面语言** | 简体中文 / English 即时切换，无需重启，保留当前队列和编辑状态。 |
-| **性能与隐私** | C++ 原生波形、质量指标和搜索索引，多级回退；API Key 使用 Windows DPAPI 加密；日志脱敏；只上传必要音频或用户确认翻译的文字。 |
+| **性能与隐私** | C++ 原生波形统计、能量停顿检测、时间轴对齐、逐词对齐、质量指标与搜索索引，多级回退；API Key 使用 Windows DPAPI 加密；日志脱敏；只上传必要音频或用户确认翻译的文字。 |
 
 ## 界面预览
 
@@ -59,7 +74,7 @@ python -m pip install -r requirements.txt
 python -m framevoice
 ```
 
-也可以双击 `启动字幕助手.bat`；脚本优先使用项目中的 `.venv`。
+也可以直接双击 `启动字幕助手.bat`：脚本优先使用项目中的 `.venv`，首次运行会自动安装界面依赖，并把用户数据目录指向项目内的 `.userdata`。
 
 ### 配置 API Key
 
@@ -72,20 +87,34 @@ python -m framevoice
    python -m framevoice.common.config --save-key
    ```
 
+   同模块还支持 `--status` 查看配置状态、`--clear-key` 清除本机保存的密钥。
+
 3. 设置环境变量 `DEEPSEEK_API_KEY`。环境变量优先级高于本机保存值。
 
 密钥使用 Windows DPAPI 加密后保存到本机 `settings.json`，不会提交到仓库或写入日志。
 
 ### 生成第一条字幕
 
-1. 将视频或音频拖入主窗口，或点击选择文件。
+1. 将视频或音频拖入主窗口，或点击选择文件（支持常见视频 / 音频容器）。
 2. 设置保存位置、每行字数（10–24）以及是否同时导出 TXT。
 3. 点击 **开始识别**。
 4. 完成后打开内置编辑器校对，或直接打开生成的 `.srt`。
 
 默认输出到源文件目录。同名文件存在时自动使用 `名称 (2).srt`、`名称 (3).srt`，不会覆盖已有字幕。
 
-## 编辑台工作流
+## 编辑台与工作流
+
+整体流程：
+
+```text
+媒体文件
+  └─ FFmpeg 探测 / 静音检测 / 能量包络
+       └─ 停顿感知分片 → DeepSeek ASR（并发、检查点、重试）
+            └─ 排版 + 全局时间轴对齐 → SRT / TXT
+                 └─ 编辑台校对 → 翻译 / 逐词对齐 / 剪辑 / 烧录
+```
+
+### 编辑台布局
 
 编辑台按“命令区、预览区、字幕列表、字幕详情、时间轴”分区：
 
@@ -130,7 +159,7 @@ python -m framevoice
 
 ## 字幕格式与时间轴
 
-### 导入与导出
+### 支持格式
 
 | 格式 | 导入 | 导出 | 说明 |
 | --- | :---: | :---: | --- |
@@ -141,7 +170,7 @@ python -m framevoice
 | JSON | ✓ | ✓ | FrameVoice 结构化格式及通用 `cues` 数组 |
 | TXT | — | ✓ | 与 SRT 同步生成纯文本稿 |
 
-### 时间轴如何生成
+### 近似时间轴如何生成
 
 DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的是**近似时间轴**：
 
@@ -171,12 +200,12 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 - **自动有限重试**：明确未受理的网络错误、HTTP 408 / 429 / 503，最多 4 次尝试并尊重 `Retry-After`。
 - **明确失败**：HTTP 400 / 401 / 402 / 403 / 413 / 422 等不会自动重试，直接显示原因。
 - **结果不确定**：读超时、连接中断、HTTP 500 / 502 / 504、非法成功响应或请求在途时进程退出，会标记为 `uncertain`，绝不静默重发。用户确认后才重试，并提示可能再次计费。
-- **片段检查点**：每个成功片段立即写入 SQLite。暂停、失败或意外退出后只补未完成片段。
+- **片段检查点**：每个成功片段立即写入 SQLite；暂停、失败或意外退出后只补未完成片段。
 - **SRT / TXT 独立记账**：字幕已保存但 TXT 失败时保留“部分完成”，重试只导出文本，不重复请求 ASR。
 
 ## 性能与可靠性
 
-### 原生 C++ 加速与回退
+### 原生 C++ 加速与自动回退
 
 | 文件 | 职责 |
 | --- | --- |
@@ -248,7 +277,7 @@ Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/win
 
 ## 开发、测试与构建
 
-### 安装开发依赖与运行测试
+### 运行测试
 
 ```powershell
 python -m venv .venv
@@ -257,9 +286,9 @@ python -m pip install -r requirements-dev.txt
 python -m pytest
 ```
 
-测试使用本地假 ASR / 翻译服务与真实 FFmpeg 合成素材，不调用真实 DeepSeek 计费接口。当前测试覆盖媒体探测、分片、波形、时间轴、字幕格式导入导出、质量检查、检查点恢复、`.fvproj`、翻译缓存、后台任务、编辑器交互、双语界面、Windows 图标及原生一致性。
+测试使用本地假 ASR / 翻译服务与真实 FFmpeg 合成素材，不调用真实 DeepSeek 计费接口。覆盖媒体探测、分片、波形、时间轴、字幕格式导入导出、质量检查、检查点恢复、`.fvproj`、翻译缓存、后台任务、编辑器交互、双语界面、Windows 图标及原生一致性。
 
-### 常用工具
+### 工具脚本
 
 | 命令 / 脚本 | 用途 |
 | --- | --- |
@@ -268,10 +297,11 @@ python -m pytest
 | `python tools/build_exe.py` | 使用 PyInstaller 构建 Windows 单文件夹 EXE |
 | `python tools/evaluate_timeline.py` | 根据参考 JSON 评估字幕时间轴误差 |
 | `python tools/render_previews.py` | 重新生成 `docs/` 界面预览 |
+| `python tools/make_icon.py` | 生成 `assets/app.png` 与 `assets/app.ico` 图标 |
 | `python tools/make_tts_sample.py` | 生成合成语音烟测素材 |
 | `python tools/asr_smoke.py` | 可选真实 DeepSeek ASR 烟测；仅在显式配置时可能计费 |
 
-## 项目结构
+### 项目结构
 
 ```text
 FrameVoice/
@@ -338,7 +368,7 @@ FrameVoice/
 - **Translation and alignment**: resumable batch translation cache, bilingual output, strict response validation, approximate word/character timing JSON, hard-subtitle burn-in, and background video trimming with progress and cancellation.
 - **Projects and recovery**: portable SQLite `.fvproj` projects persist cues, styles, translation cache and alignment results; SRT drafts and local translation cache support crash recovery.
 - **Chinese / English UI**: switch language in Settings and apply immediately without restarting or losing queued work.
-- **Native acceleration**: C++ waveform statistics, energy valleys, waveform rendering, quality metrics and inverted search index, with NumPy and pure-Python fallbacks plus Windows MSVC ABI verification CI.
+- **Native acceleration**: C++ waveform statistics, energy-pause detection, waveform rendering, quality metrics, global DP timeline alignment, word alignment and inverted search index, with NumPy and pure-Python fallbacks plus Windows MSVC ABI verification CI.
 - **Privacy**: API keys are protected with Windows DPAPI; ASR uploads only extracted audio chunks; translation uploads only user-confirmed subtitle text; logs and errors are redacted.
 
 For commands, architecture, privacy boundaries and limitations, see the Chinese sections above; identifiers, module names and CLI commands are language-neutral.
