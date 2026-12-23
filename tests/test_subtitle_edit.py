@@ -4,6 +4,7 @@ import pytest
 
 from framevoice.core.subtitle_edit import (
     SubtitleEditError,
+    SubtitleQualityCache,
     auto_fix_subtitles,
     check_subtitle_quality,
     delete_editor_draft,
@@ -189,6 +190,24 @@ def test_quality_check_reports_reading_speed_width_and_timing_issues():
     assert overlap and overlap[0].severity == "error"
     # 自定义每行字宽实时影响检查结果
     assert check_subtitle_quality([Cue(0, 2000, "一二三四五六")], max_line_chars=5)[0]
+
+
+def test_quality_cache_recomputes_only_changed_and_neighbor_rows():
+    cues = [Cue(i * 2000, i * 2000 + 1800, f"正常字幕内容{i}") for i in range(200)]
+    cache = SubtitleQualityCache()
+    first = cache.update(cues)
+    assert len(first) == 200 and cache.last_recomputed == 200
+    # 只修改第 50 条文本 -> 只重算该条
+    changed = list(cues)
+    changed[50] = Cue(changed[50].start_ms, changed[50].end_ms, "快" * 80)
+    second = cache.update(changed)
+    assert cache.last_recomputed == 1
+    assert second[50] != first[50] and second[49] == first[49]
+    # 修改结束时间影响本条与下一条的重叠判断 -> 只重算两条
+    timing = list(changed)
+    timing[10] = Cue(timing[10].start_ms, timing[10].end_ms + 500, timing[10].text)
+    cache.update(timing)
+    assert cache.last_recomputed == 2
 
 
 def test_batch_shift_and_resize_respect_boundaries_and_neighbors():

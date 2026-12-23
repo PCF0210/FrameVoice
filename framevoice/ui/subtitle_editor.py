@@ -8,7 +8,7 @@ import time
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QShortcut, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -46,6 +46,7 @@ from ..common.config import get_data_dir
 from ..common.security import redact_text
 from ..core.subtitle_edit import (
     SubtitleEditError,
+    SubtitleQualityCache,
     auto_fix_subtitles,
     check_subtitle_quality,
     delete_editor_draft,
@@ -189,6 +190,10 @@ class SubtitleTimelineWidget(QWidget):
         self._wave_amp: tuple[float, ...] = ()
         self._wave_rms: tuple[float, ...] = ()
         self._wave_active: tuple[bool, ...] = ()
+        self._wave_revision = 0
+        self._wave_layer_cache: QPixmap | None = None
+        self._wave_cache_key: tuple | None = None
+        self._wave_cache_builds = 0
         self._wave_frame_ms = 20
         self._wave_loading = False
         self._zoom = 1.0
@@ -214,12 +219,16 @@ class SubtitleTimelineWidget(QWidget):
         self.update()
 
     def set_waveform_loading(self, loading: bool) -> None:
-        self._wave_loading = bool(loading)
+        value = bool(loading)
+        if value != self._wave_loading:
+            self._wave_loading = value
+            self._wave_revision += 1
         self.update()
 
     def set_waveform(self, envelope) -> None:
         """接收 EnergyEnvelope，把 dB 电平归一化成 0..1 的波形幅度。"""
         self._wave_loading = False
+        self._wave_revision += 1
         if envelope is None or getattr(envelope, "frame_ms", 0) <= 0 or not getattr(envelope, "db", ()):
             self._wave_amp = ()
             self._wave_rms = ()
@@ -354,6 +363,56 @@ class SubtitleTimelineWidget(QWidget):
             return -1, ""
         return best[1], best[2]
 
+    def _ensure_wave_layer(self) -> QPixmap:
+        """只在尺寸、缩放视窗或波形数据变化时重绘波形，播放移动时复用 QPixmap。"""
+        width, height = max(1, self.width()), max(1, self.height())
+        key = (width, height, self._view_start_ms, self._view_end_ms, self._wave_revision)
+        if self._wave_layer_cache is not None and self._wave_cache_key == key:
+            return self._wave_layer_cache
+        pixmap = QPixmap(width, height)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        left, right = 10.0, max(11.0, float(width) - 10.0)
+        center, half = 37.0, 27.0
+        view_start = self._view_start_ms
+        view_span = max(1, self._view_end_ms - view_start)
+        if self._wave_amp:
+            n = len(self._wave_amp)
+            frame_ms = max(1, self._wave_frame_ms)
+            total_wave_ms = n * frame_ms
+            ms_per_px = view_span / max(1.0, right - left)
+            for px in range(int(left), int(right) + 1):
+                ms = view_start + (px - left) / max(1.0, right - left) * view_span
+                if ms < 0:
+                    continue
+                if ms >= total_wave_ms:
+                    break
+                f0 = max(0, int(ms // frame_ms))
+                f1 = max(f0 + 1, int(((ms + ms_per_px) // frame_ms)) + 1)
+                upper = min(n, f1)
+                amp = max(self._wave_amp[f0:upper], default=0.0)
+                active = any(self._wave_active[f0:upper])
+                if active:
+                    p.fillRect(px, int(center - half), 1, int(half * 2), QColor("#0F2A23"))
+                if amp > 0.008:
+                    peak_h = max(1.0, amp * half)
+                    p.setPen(QPen(QColor("#3A9278"), 1))
+                    p.drawLine(px, int(round(center - peak_h)), px, int(round(center + peak_h)))
+                    rms_amp = max(self._wave_rms[f0:upper], default=0.0) if self._wave_rms else amp
+                    rms_h = max(0.0, min(amp, rms_amp) * half)
+                    if rms_h > 0.5:
+                        p.setPen(QPen(QColor("#8CE9CB"), 1))
+                        p.drawLine(px, int(round(center - rms_h)), px, int(round(center + rms_h)))
+        elif self._wave_loading:
+            p.setPen(QColor("#547268"))
+            p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, "正在分析音频波形…")
+        p.end()
+        self._wave_layer_cache = pixmap
+        self._wave_cache_key = key
+        self._wave_cache_builds += 1
+        return pixmap
+
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
@@ -377,36 +436,8 @@ class SubtitleTimelineWidget(QWidget):
             p.drawLine(int(x), 6, int(x), 100)
         p.setPen(QPen(QColor("#1B3A31"), 1))
         p.drawLine(int(left), int(center), int(right), int(center))
-        # 音频波形：每像素列取覆盖帧的最大幅度
-        if self._wave_amp:
-            n = len(self._wave_amp)
-            frame_ms = max(1, self._wave_frame_ms)
-            total_wave_ms = n * frame_ms
-            for px in range(int(left), int(right) + 1):
-                ms = view_start + (px - left) / max(1.0, right - left) * view_span
-                if ms < 0:
-                    continue
-                if ms >= total_wave_ms:
-                    break
-                ms_per_px = view_span / max(1.0, right - left)
-                f0 = max(0, int(ms // frame_ms))
-                f1 = max(f0 + 1, int(((ms + ms_per_px) // frame_ms)) + 1)
-                amp = max(self._wave_amp[f0 : min(n, f1)], default=0.0)
-                active = any(self._wave_active[f0 : min(n, f1)])
-                if active:
-                    p.fillRect(px, int(center - half), 1, int(half * 2), QColor("#0F2A23"))
-                if amp > 0.008:
-                    peak_h = max(1.0, amp * half)
-                    p.setPen(QPen(QColor("#3A9278"), 1))
-                    p.drawLine(px, int(round(center - peak_h)), px, int(round(center + peak_h)))
-                    rms_amp = max(self._wave_rms[f0 : min(n, f1)], default=0.0) if self._wave_rms else amp
-                    rms_h = max(0.0, min(amp, rms_amp) * half)
-                    if rms_h > 0.5:
-                        p.setPen(QPen(QColor("#8CE9CB"), 1))
-                        p.drawLine(px, int(round(center - rms_h)), px, int(round(center + rms_h)))
-        elif self._wave_loading:
-            p.setPen(QColor("#547268"))
-            p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, "正在分析音频波形…")
+        # 波形静态层来自 QPixmap 缓存，播放时只重画笔头与字幕块
+        p.drawPixmap(0, 0, self._ensure_wave_layer())
         # 字幕块与拖动手柄
         for idx, _cue in enumerate(self._cues):
             start, end = self._display_range(idx)
@@ -741,6 +772,7 @@ class SubtitleEditorDialog(QDialog):
         self.media_path = Path(media_path) if media_path else None
         self.txt_path = Path(txt_path) if txt_path else None
         self.max_line_chars = max(1, int(max_line_chars))
+        self._quality_cache = SubtitleQualityCache(max_line_chars=self.max_line_chars)
         self.draft_dir = Path(draft_dir) if draft_dir is not None else get_data_dir() / "editor_drafts"
         self._draft_path = draft_file_path(self.draft_dir, self.srt_path)
         self._autosave_interval_ms = max(200, int(autosave_interval_ms))
@@ -1378,7 +1410,7 @@ class SubtitleEditorDialog(QDialog):
         self._sync_actions()
 
     def _refresh_quality(self) -> None:
-        self._quality_issues = check_subtitle_quality(self.cues, max_line_chars=self.max_line_chars)
+        self._quality_issues = self._quality_cache.update(self.cues)
         errors = 0
         warnings = 0
         for issues in self._quality_issues:

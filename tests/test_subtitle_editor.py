@@ -283,8 +283,21 @@ def test_editor_waveform_and_dragging_subtitle_boundary(work_tmp, editor_qapp):
         dialog.timeline.set_waveform(EnergyEnvelope(frame_ms=20, db=levels))
         assert len(dialog.timeline._wave_amp) == len(levels)
         assert 0.0 <= min(dialog.timeline._wave_amp) <= max(dialog.timeline._wave_amp) <= 1.0
-        # 强制触发一次带波形的绘制
+        dialog.timeline.resize(520, 112)
+        QTest.qWait(20)
+        # 强制触发一次带波形的绘制，随后移动播放头应复用 QPixmap 缓存
         assert not dialog.timeline.grab().isNull()
+        builds = dialog.timeline._wave_cache_builds
+        dialog.timeline.set_position(1200)
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._wave_cache_builds == builds
+        # 缩放改变视窗，静态波形层需要重建一次
+        dialog.timeline.zoom_by(2.0, anchor_ms=1200)
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._wave_cache_builds == builds + 1
+        dialog.timeline.reset_zoom()
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._wave_cache_builds == builds + 2
 
         dialog._select_row(1)
         dialog.timeline.resize(520, 112)

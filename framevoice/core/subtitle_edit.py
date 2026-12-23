@@ -281,6 +281,126 @@ def insert_cue_at(cues: list[Cue], at_ms: int, duration_ms: int = 0, *, default_
     return result, result.index(cue)
 
 
+def _evaluate_cue_quality(
+    cue: Cue,
+    prev_end: int,
+    *,
+    max_line_chars: int,
+    max_lines: int,
+    min_duration_ms: int,
+    max_duration_ms: int,
+    max_reading_speed: float,
+) -> tuple[SubtitleIssue, ...]:
+    issues: list[SubtitleIssue] = []
+    duration = cue.end_ms - cue.start_ms
+    if cue.start_ms < 0 or duration <= 0:
+        issues.append(SubtitleIssue("error", "time_invalid", "时间范围无效：结束必须晚于开始"))
+    if prev_end >= 0 and cue.start_ms < prev_end:
+        issues.append(SubtitleIssue("error", "overlap", "与上一条字幕时间重叠"))
+    text = str(cue.text)
+    if not text.strip():
+        issues.append(SubtitleIssue("error", "empty", "字幕文本为空"))
+    else:
+        if duration > 0:
+            if duration < min_duration_ms:
+                issues.append(SubtitleIssue(
+                    "warning", "too_short",
+                    f"显示时间过短（{duration} ms，建议至少 {min_duration_ms} ms）",
+                ))
+            if duration > max_duration_ms:
+                issues.append(SubtitleIssue(
+                    "warning", "too_long",
+                    f"显示时间过长（{duration / 1000.0:.1f} 秒，建议不超过 {max_duration_ms / 1000.0:g} 秒）",
+                ))
+            cjk = 0
+            latin = 0
+            for ch in text:
+                if ch.isspace():
+                    continue
+                if ch.isascii() and ch.isalnum():
+                    latin += 1
+                elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
+                    cjk += 1
+            reading_units = cjk + latin * 0.5
+            if reading_units > 0:
+                speed = reading_units / (duration / 1000.0)
+                if speed > max_reading_speed + 1e-9:
+                    issues.append(SubtitleIssue(
+                        "warning", "fast_reading",
+                        f"阅读速度过快（约 {speed:.1f} 字/秒，建议不超过 {max_reading_speed:g} 字/秒）",
+                    ))
+        lines = text.split("\n")
+        if len(lines) > max_lines:
+            issues.append(SubtitleIssue(
+                "warning", "too_many_lines", f"超过 {max_lines} 行（当前 {len(lines)} 行）",
+            ))
+        for line_no, line in enumerate(lines, start=1):
+            width = display_width(line.strip())
+            if width > max_line_chars + 1e-9:
+                issues.append(SubtitleIssue(
+                    "warning", "line_too_wide",
+                    f"第 {line_no} 行过宽（{width:.1f}/{max_line_chars} 字宽）",
+                ))
+            stripped = line.strip()
+            if stripped and stripped[0] in "，。！？；：、,.!?;:":
+                issues.append(SubtitleIssue(
+                    "warning", "leading_punctuation", f"第 {line_no} 行以标点开头",
+                ))
+    return tuple(issues)
+
+
+class SubtitleQualityCache:
+    """按条缓存质量检查结果；输入编辑时仅重算被修改条及受前一条结束时间影响的条。"""
+
+    def __init__(
+        self,
+        *,
+        max_line_chars: int = 16,
+        max_lines: int = 2,
+        min_duration_ms: int = 600,
+        max_duration_ms: int = 7000,
+        max_reading_speed: float = 9.0,
+    ):
+        self.max_line_chars = max_line_chars
+        self.max_lines = max_lines
+        self.min_duration_ms = min_duration_ms
+        self.max_duration_ms = max_duration_ms
+        self.max_reading_speed = max_reading_speed
+        self._signatures: list[tuple[int, int, str, int]] = []
+        self._results: list[tuple[SubtitleIssue, ...]] = []
+        self.last_recomputed = 0
+
+    def update(self, cues: list[Cue], *, force: bool = False) -> list[tuple[SubtitleIssue, ...]]:
+        signatures: list[tuple[int, int, str, int]] = []
+        results: list[tuple[SubtitleIssue, ...]] = []
+        prev_end = -1
+        recomputed = 0
+        old_sigs = self._signatures
+        old_results = self._results
+        for i, cue in enumerate(cues):
+            signature = (cue.start_ms, cue.end_ms, cue.text, prev_end)
+            if not force and i < len(old_sigs) and old_sigs[i] == signature:
+                issues = old_results[i]
+            else:
+                issues = _evaluate_cue_quality(
+                    cue, prev_end,
+                    max_line_chars=self.max_line_chars,
+                    max_lines=self.max_lines,
+                    min_duration_ms=self.min_duration_ms,
+                    max_duration_ms=self.max_duration_ms,
+                    max_reading_speed=self.max_reading_speed,
+                )
+                recomputed += 1
+            signatures.append(signature)
+            results.append(issues)
+            if cue.end_ms - cue.start_ms > 0:
+                prev_end = cue.end_ms
+        self._signatures = signatures
+        self._results = results
+        self.last_recomputed = recomputed
+        return list(results)
+
+
 def check_subtitle_quality(
     cues: list[Cue],
     *,
@@ -291,68 +411,12 @@ def check_subtitle_quality(
     max_reading_speed: float = 9.0,
 ) -> list[tuple[SubtitleIssue, ...]]:
     """实时字幕质量检查：时长、阅读速度、行宽、行数、行首标点、空文本与时间重叠。"""
-    results: list[tuple[SubtitleIssue, ...]] = []
-    prev_end = -1
-    for cue in cues:
-        issues: list[SubtitleIssue] = []
-        duration = cue.end_ms - cue.start_ms
-        if cue.start_ms < 0 or duration <= 0:
-            issues.append(SubtitleIssue("error", "time_invalid", "时间范围无效：结束必须晚于开始"))
-        if prev_end >= 0 and cue.start_ms < prev_end:
-            issues.append(SubtitleIssue("error", "overlap", "与上一条字幕时间重叠"))
-        text = str(cue.text)
-        if not text.strip():
-            issues.append(SubtitleIssue("error", "empty", "字幕文本为空"))
-        else:
-            if duration > 0:
-                if duration < min_duration_ms:
-                    issues.append(SubtitleIssue(
-                        "warning", "too_short",
-                        f"显示时间过短（{duration} ms，建议至少 {min_duration_ms} ms）",
-                    ))
-                if duration > max_duration_ms:
-                    issues.append(SubtitleIssue(
-                        "warning", "too_long",
-                        f"显示时间过长（{duration / 1000.0:.1f} 秒，建议不超过 {max_duration_ms / 1000.0:g} 秒）",
-                    ))
-                cjk = 0
-                latin = 0
-                for ch in text:
-                    if ch.isspace():
-                        continue
-                    if ch.isascii() and ch.isalnum():
-                        latin += 1
-                    elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
-                        cjk += 1
-                reading_units = cjk + latin * 0.5
-                if reading_units > 0:
-                    speed = reading_units / (duration / 1000.0)
-                    if speed > max_reading_speed + 1e-9:
-                        issues.append(SubtitleIssue(
-                            "warning", "fast_reading",
-                            f"阅读速度过快（约 {speed:.1f} 字/秒，建议不超过 {max_reading_speed:g} 字/秒）",
-                        ))
-            lines = text.split("\n")
-            if len(lines) > max_lines:
-                issues.append(SubtitleIssue(
-                    "warning", "too_many_lines", f"超过 {max_lines} 行（当前 {len(lines)} 行）",
-                ))
-            for line_no, line in enumerate(lines, start=1):
-                width = display_width(line.strip())
-                if width > max_line_chars + 1e-9:
-                    issues.append(SubtitleIssue(
-                        "warning", "line_too_wide",
-                        f"第 {line_no} 行过宽（{width:.1f}/{max_line_chars} 字宽）",
-                    ))
-                stripped = line.strip()
-                if stripped and stripped[0] in "，。！？；：、,.!?;:":
-                    issues.append(SubtitleIssue(
-                        "warning", "leading_punctuation", f"第 {line_no} 行以标点开头",
-                    ))
-        results.append(tuple(issues))
-        if duration > 0:
-            prev_end = cue.end_ms
-    return results
+    cache = SubtitleQualityCache(
+        max_line_chars=max_line_chars, max_lines=max_lines,
+        min_duration_ms=min_duration_ms, max_duration_ms=max_duration_ms,
+        max_reading_speed=max_reading_speed,
+    )
+    return cache.update(cues)
 
 
 def shift_cues(

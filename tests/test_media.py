@@ -178,6 +178,21 @@ def test_energy_valleys_synthetic_levels():
     assert energy_valleys(env, 0, 30) == ()
 
 
+def test_native_and_python_energy_valley_detection_agree(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None:
+        pytest.skip("C++ native waveform extension not built on this machine")
+    levels = [-22.0] * 300
+    for frame, value in ((40, -40.0), (95, -35.0), (180, -48.0), (260, -33.0)):
+        levels[frame] = value
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    native = media_module.energy_valleys(env, 0, 6000, min_drop_db=6.0, window_ms=140, min_sep_ms=90)
+    monkeypatch.setattr(media_module, "_native", None)
+    python_result = media_module.energy_valleys(env, 0, 6000, min_drop_db=6.0, window_ms=140, min_sep_ms=90)
+    assert native == python_result and native
+
+
 def test_waveform_cache_roundtrip_and_invalidation(work_tmp):
     media = work_tmp / "clip.mp4"
     env = EnergyEnvelope(

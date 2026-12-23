@@ -579,6 +579,13 @@ def energy_valleys(
     last = min(n - 3, int(math.ceil(end_ms / frame)) - 1)
     if last < first:
         return ()
+    if _native is not None and sys.byteorder == "little":
+        raw_doubles = array("d", levels).tobytes()
+        found = _native.find_energy_valleys(
+            raw_doubles, int(frame), int(start_ms), int(end_ms),
+            int(win), int(min_sep_ms), float(min_drop_db),
+        )
+        return tuple(EnergyValley(int(t), float(db)) for t, db in found)
     candidates: list[EnergyValley] = []
     for i in range(first, last + 1):
         center = levels[i]

@@ -5,6 +5,60 @@
 #include <cstdint>
 #include <vector>
 
+static PyObject* find_energy_valleys(PyObject* /*self*/, PyObject* args) {
+    Py_buffer view;
+    int frame_ms, start_ms, end_ms, win, min_sep_ms;
+    double min_drop_db;
+    if (!PyArg_ParseTuple(args, "y*iiiiid", &view, &frame_ms, &start_ms, &end_ms, &win, &min_sep_ms, &min_drop_db)) {
+        return nullptr;
+    }
+    const Py_ssize_t n = view.len / static_cast<Py_ssize_t>(sizeof(double));
+    if (frame_ms <= 0 || n < 5) {
+        PyBuffer_Release(&view);
+        return PyList_New(0);
+    }
+    const auto* levels = static_cast<const double*>(view.buf);
+    const Py_ssize_t first = std::max<Py_ssize_t>(2, start_ms / frame_ms);
+    const Py_ssize_t last = std::min<Py_ssize_t>(n - 3, static_cast<Py_ssize_t>(std::ceil(end_ms / static_cast<double>(frame_ms))) - 1);
+    std::vector<std::pair<int, double>> candidates;
+    if (last >= first) {
+        Py_BEGIN_ALLOW_THREADS
+        for (Py_ssize_t i = first; i <= last; ++i) {
+            const double center = levels[i];
+            if (center > levels[i - 1] + 1e-6 || center > levels[i + 1] + 1e-6) continue;
+            double left_peak = -1e300;
+            for (Py_ssize_t j = std::max<Py_ssize_t>(0, i - win); j < i; ++j) left_peak = std::max(left_peak, levels[j]);
+            double right_peak = -1e300;
+            for (Py_ssize_t j = i + 1; j < std::min<Py_ssize_t>(n, i + win + 1); ++j) right_peak = std::max(right_peak, levels[j]);
+            const double drop = std::min(left_peak, right_peak) - center;
+            if (drop < min_drop_db) continue;
+            const int time_ms = static_cast<int>(i * frame_ms + frame_ms / 2);
+            if (time_ms >= start_ms + 60 && time_ms <= end_ms - 60) candidates.emplace_back(time_ms, center);
+        }
+        Py_END_ALLOW_THREADS
+    }
+    PyBuffer_Release(&view);
+    std::vector<std::pair<int, double>> filtered;
+    for (const auto& item : candidates) {
+        if (!filtered.empty() && item.first - filtered.back().first < min_sep_ms) {
+            if (item.second < filtered.back().second) filtered.back() = item;
+        } else {
+            filtered.push_back(item);
+        }
+    }
+    PyObject* result = PyList_New(static_cast<Py_ssize_t>(filtered.size()));
+    if (!result) return nullptr;
+    for (size_t i = 0; i < filtered.size(); ++i) {
+        PyObject* pair = Py_BuildValue("(id)", filtered[i].first, filtered[i].second);
+        if (!pair) {
+            Py_DECREF(result);
+            return nullptr;
+        }
+        PyList_SET_ITEM(result, static_cast<Py_ssize_t>(i), pair);
+    }
+    return result;
+}
+
 static PyObject* rms_peak_frames(PyObject* /*self*/, PyObject* args) {
     Py_buffer view;
     Py_ssize_t frame_samples = 0;
@@ -61,6 +115,7 @@ static PyObject* rms_peak_frames(PyObject* /*self*/, PyObject* args) {
 
 static PyMethodDef Methods[] = {
     {"rms_peak_frames", rms_peak_frames, METH_VARARGS, "Compute RMS dB and true peak frames from little-endian int16 PCM."},
+    {"find_energy_valleys", find_energy_valleys, METH_VARARGS, "Find local energy valleys with sliding-window peak drop."},
     {nullptr, nullptr, 0, nullptr},
 };
 
