@@ -26,7 +26,7 @@
 - **流式波形解码与缓存**：QProcess 边解码边按块累计 RMS/峰值，不在内存保存完整 PCM；缓存按文件路径、大小、修改时间校验并自动清理过期/超额文件，长视频打开不阻塞界面，再次打开同一视频通常近乎即时。
 - **播放辅助工具**：支持 0.5×–2× 倍速、上一条/下一条字幕、逐帧前后移动（约 33 ms）、循环当前选中字幕、播到选中字幕末尾自动暂停以及音量调节。
 - **多格式导出与样式模板**：编辑器“导出为…”（Ctrl+E）支持 SRT、WebVTT（.vtt）、ASS、SSA、LRC、JSON；ASS/SSA 内置“经典白字黑边”“短视频醒目黄字”“电影柔和白字”“简约细边字幕”四套样式模板，可设置字体、字号、颜色、描边、阴影和边距。
-- **虚拟化表格与原生加速**：字幕列表采用 QAbstractTableModel + QTableView 虚拟化模型，按二分查找只绘制可见范围；波形多级峰值/RMS/活动金字塔与 RGBA 像素层由 C++ 生成并缓存为 QPixmap，二进制 .fvwave 缓存按 LRU 清理；C++ 流式 PCM 累计器、能量低谷检测、批量质量指标与 NumPy/Python 回退结果一致（native/framevoice_native.cpp，tools/build_native.py 构建）。
+- **虚拟化表格与原生加速**：字幕列表采用 QAbstractTableModel + QTableView 虚拟化模型，按二分查找只绘制可见范围；波形多级峰值/RMS/活动金字塔与 RGBA 像素层由 C++ 生成并缓存为 QPixmap，二进制 .fvwave 缓存按 LRU 清理；C++ 流式 PCM 累计器、能量低谷检测、批量质量指标与 NumPy/Python 回退结果一致（源码位于 native/waveform_stats.cpp、waveform_render.cpp、waveform_builder.cpp、quality_metrics.cpp、module.cpp，tools/build_native.py 构建）。
 - **简单视频剪辑**：编辑器“视频剪辑…”支持按入点/出点导出视频片段，或删除中间区间并拼接剩余视频；可选精确重编码或快速流复制，并能同步裁切、重映射和导出对应 SRT 字幕。
 - **断点续传**：每个成功片段立即写入本机 SQLite；暂停、失败或意外退出后只补未完成片段，已成功片段不重复请求。
 - **结果不确定保护**：请求已发出但结果未知时标记为 uncertain，不会自动重发；必须由用户确认，并提示可能再次计费。
@@ -165,7 +165,7 @@ python -m pytest
 │     └─ theme.py           颜色、字体与 QSS 主题
 ├─ tests/                   自动化测试与本地假 ASR 服务
 ├─ tools/                   评测、预览、打包与烟测工具
-├─ native/                  C++ 波形分析扩展源码
+├─ native/                  C++ 扩展源码：波形统计 / RGBA 渲染 / 流式累计 / 质量指标 / 模块入口
 ├─ assets/                  应用图标与第三方许可证
 ├─ docs/                    当前界面预览与时间轴参考模板
 ├─ 启动字幕助手.bat

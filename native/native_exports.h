@@ -1,0 +1,10 @@
+#pragma once
+
+#include <Python.h>
+
+PyObject* fv_rms_peak_frames(PyObject* self, PyObject* args);
+PyObject* fv_find_energy_valleys(PyObject* self, PyObject* args);
+PyObject* fv_build_waveform_pyramid(PyObject* self, PyObject* args);
+PyObject* fv_render_waveform_rgba(PyObject* self, PyObject* args);
+PyObject* fv_quality_metrics_batch(PyObject* self, PyObject* args);
+PyObject* fv_get_waveform_builder_type(void);

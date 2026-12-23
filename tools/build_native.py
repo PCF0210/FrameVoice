@@ -10,7 +10,7 @@ import sysconfig
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / "native" / "framevoice_native.cpp"
+NATIVE_DIR = ROOT / "native"
 OUT_DIR = ROOT / "framevoice" / "native"
 
 
@@ -48,11 +48,16 @@ def main() -> int:
     objdir = ROOT / "build" / "native"
     objdir.mkdir(parents=True, exist_ok=True)
     OUT_DIR.mkdir(parents=True, exist_ok=True)
+    sources = sorted(NATIVE_DIR.glob("*.cpp"))
+    if not sources:
+        print("native/ 目录下没有 C++ 源文件。")
+        return 2
+    quoted_sources = " ".join(f'"{src}"' for src in sources)
     command = (
-        f'call "{vcvars}" >nul && cl /nologo /O2 /EHsc /LD /I"{include}" '
-        f'/Fo:"{objdir / "framevoice_native.obj"}" "{SOURCE}" /Fe:"{output}" /link /LIBPATH:"{libdir}"'
+        f'call "{vcvars}" >nul && cl /nologo /O2 /EHsc /LD /I"{include}" /I"{NATIVE_DIR}" '
+        f'{quoted_sources} /Fe:"{output}" /link /LIBPATH:"{libdir}"'
     )
-    proc = subprocess.run(command, shell=True, cwd=str(ROOT), capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(command, shell=True, cwd=str(objdir), capture_output=True, text=True, timeout=180)
     print(proc.stdout.strip())
     if proc.returncode != 0:
         print(proc.stderr.strip(), file=sys.stderr)
