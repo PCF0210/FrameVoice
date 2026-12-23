@@ -204,11 +204,12 @@ def test_waveform_cache_roundtrip_and_invalidation(work_tmp):
         active=(True, True, True),
     )
     path = save_waveform_cache(work_tmp / "cache", media, env, size=123, mtime_ns=456)
-    assert path.is_file()
+    assert path.is_file() and path.suffix == ".fvwave"
+    assert path.read_bytes().startswith(b"FVWAVE02")
     loaded = load_waveform_cache(work_tmp / "cache", media, size=123, mtime_ns=456)
     assert loaded is not None
-    assert loaded.frame_ms == 20 and loaded.db == env.db
-    assert loaded.peak == env.peak and loaded.active == env.active
+    assert loaded.frame_ms == 20 and loaded.db == pytest.approx(env.db, abs=1e-4)
+    assert loaded.peak == pytest.approx(env.peak, abs=1e-5) and loaded.active == env.active
     # 文件大小或修改时间变化后缓存失效
     assert load_waveform_cache(work_tmp / "cache", media, size=124, mtime_ns=456) is None
     assert load_waveform_cache(work_tmp / "cache", media, size=123, mtime_ns=457) is None
@@ -259,8 +260,46 @@ def test_streaming_energy_builder_matches_whole_buffer_across_chunks():
     builder.feed(b"\x00")
     streamed = builder.finish()
     assert streamed is not None and builder.frame_count == len(whole.db)
-    assert streamed.db == whole.db and streamed.peak == whole.peak
+    assert streamed.db == pytest.approx(whole.db, abs=1e-4)
+    assert streamed.peak == pytest.approx(whole.peak, abs=1e-5)
     assert streamed.active == whole.active
+
+
+def test_streaming_energy_builder_python_fallback_matches(monkeypatch):
+    import framevoice.core.media as media_module
+
+    rate = 8000
+    samples = array.array("h", (int(15000 * math.sin(2 * math.pi * 220 * i / rate)) for i in range(rate)))
+    pcm = samples.tobytes()
+    whole = energy_envelope_from_pcm(pcm, sample_rate=rate, frame_ms=20)
+    monkeypatch.setattr(media_module, "_native", None)
+    builder = EnergyEnvelopeBuilder(sample_rate=rate, frame_ms=20)
+    for pos in range(0, len(pcm), 701):
+        builder.feed(pcm[pos : pos + 701])
+    fallback = builder.finish()
+    assert fallback is not None and len(fallback.db) == len(whole.db)
+    assert fallback.db == pytest.approx(whole.db, abs=1e-4)
+    assert fallback.peak == pytest.approx(whole.peak, abs=1e-5)
+    assert fallback.active == whole.active
+
+
+def test_native_waveform_pyramid_and_rgba_renderer():
+    import framevoice.core.media as media_module
+
+    native = media_module._native
+    if native is None or not hasattr(native, "render_waveform_rgba"):
+        pytest.skip("C++ native waveform extension not built")
+    peaks = array.array("f", [0.0, 0.2, 0.9, 0.4, 0.1, 0.8, 0.3, 0.05])
+    rms = array.array("f", [0.0, 0.1, 0.5, 0.2, 0.05, 0.4, 0.15, 0.02])
+    active = bytes([0, 1, 1, 1, 0, 1, 1, 0])
+    levels = native.build_waveform_pyramid(peaks.tobytes(), rms.tobytes(), active)
+    assert [len(level[2]) for level in levels] == [8, 4, 2, 1]
+    assert array.array("f", levels[1][0]).tolist() == pytest.approx([0.2, 0.9, 0.8, 0.3])
+    rgba = native.render_waveform_rgba(
+        peaks.tobytes(), rms.tobytes(), active, 20, 0, 160, 200, 112,
+    )
+    assert len(rgba) == 200 * 112 * 4
+    assert any(rgba[i] or rgba[i + 1] or rgba[i + 2] or rgba[i + 3] for i in range(0, len(rgba), 4))
 
 
 def test_waveform_cache_cleanup_limits_files_by_lru(work_tmp):

@@ -6,10 +6,11 @@ import os
 import math
 import bisect
 import time
+from array import array
 from pathlib import Path
 
 from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
+from PySide6.QtGui import QBrush, QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -82,6 +83,7 @@ from ..core.media import (
     load_waveform_cache,
     save_waveform_cache,
 )
+from ..core import media as media_core
 from ..core.video_edit import edit_video
 from .dialogs import ask_confirm, show_warning
 from .subtitle_table import SubtitleTableModel, SubtitleTableView
@@ -209,6 +211,7 @@ class SubtitleTimelineWidget(QWidget):
         self._wave_amp: tuple[float, ...] = ()
         self._wave_rms: tuple[float, ...] = ()
         self._wave_active: tuple[bool, ...] = ()
+        self._wave_levels: list[tuple[bytes, bytes, bytes, int, int]] = []
         self._wave_revision = 0
         self._wave_layer_cache: QPixmap | None = None
         self._wave_cache_key: tuple | None = None
@@ -254,6 +257,7 @@ class SubtitleTimelineWidget(QWidget):
             self._wave_amp = ()
             self._wave_rms = ()
             self._wave_active = ()
+            self._wave_levels = []
             self.update()
             return
         levels = envelope.db
@@ -272,7 +276,50 @@ class SubtitleTimelineWidget(QWidget):
         self._wave_rms = rms
         raw_active = tuple(getattr(envelope, "active", ()) or ())
         self._wave_active = raw_active if len(raw_active) == len(levels) else tuple(v >= peak - 38.0 for v in levels)
+        self._rebuild_wave_levels()
         self.update()
+
+    def _rebuild_wave_levels(self) -> None:
+        """构建多级峰值/RMS/活动金字塔；有 C++ 扩展时用原生批处理。"""
+        if not self._wave_amp:
+            self._wave_levels = []
+            return
+        peaks = list(self._wave_amp)
+        rms = list(self._wave_rms)
+        active = [1 if v else 0 for v in self._wave_active]
+        base_frame_ms = max(1, self._wave_frame_ms)
+        levels: list[tuple[bytes, bytes, bytes, int, int]] = []
+        native = media_core._native
+        if native is not None:
+            try:
+                raw_levels = native.build_waveform_pyramid(
+                    array("f", peaks).tobytes(), array("f", rms).tobytes(), bytes(active)
+                )
+                for idx, (pb, rb, ab) in enumerate(raw_levels):
+                    levels.append((bytes(pb), bytes(rb), bytes(ab), base_frame_ms << idx, len(ab)))
+                self._wave_levels = levels
+                return
+            except Exception:
+                levels = []
+        frame_ms = base_frame_ms
+        while peaks:
+            levels.append((
+                array("f", peaks).tobytes(), array("f", rms).tobytes(),
+                bytes(active), frame_ms, len(peaks),
+            ))
+            if len(peaks) == 1:
+                break
+            next_count = (len(peaks) + 1) // 2
+            next_p, next_r, next_a = [], [], []
+            for i in range(next_count):
+                a = i * 2
+                b = min(a + 1, len(peaks) - 1)
+                next_p.append(max(peaks[a], peaks[b]))
+                next_r.append(max(rms[a], rms[b]))
+                next_a.append(active[a] | active[b])
+            peaks, rms, active = next_p, next_r, next_a
+            frame_ms *= 2
+        self._wave_levels = levels
 
     def set_position(self, position_ms: int) -> None:
         self._position_ms = max(0, int(position_ms))
@@ -397,6 +444,32 @@ class SubtitleTimelineWidget(QWidget):
         key = (width, height, self._view_start_ms, self._view_end_ms, self._wave_revision)
         if self._wave_layer_cache is not None and self._wave_cache_key == key:
             return self._wave_layer_cache
+        native = media_core._native
+        if native is not None and self._wave_levels and self._wave_amp:
+            try:
+                span = max(1, self._view_end_ms - self._view_start_ms)
+                chosen = self._wave_levels[0]
+                for level in self._wave_levels:
+                    if span / float(level[3]) >= width * 0.45:
+                        chosen = level
+                    else:
+                        break
+                rgba = native.render_waveform_rgba(
+                    chosen[0], chosen[1], chosen[2], chosen[3],
+                    self._view_start_ms, self._view_end_ms, width, height,
+                )
+                if rgba:
+                    image = QImage(
+                        rgba, width, height, width * 4, QImage.Format.Format_RGBA8888
+                    ).copy()
+                    pixmap = QPixmap.fromImage(image)
+                    if not pixmap.isNull():
+                        self._wave_layer_cache = pixmap
+                        self._wave_cache_key = key
+                        self._wave_cache_builds += 1
+                        return pixmap
+            except Exception:
+                pass
         pixmap = QPixmap(width, height)
         pixmap.fill(Qt.GlobalColor.transparent)
         p = QPainter(pixmap)

@@ -283,6 +283,7 @@ def test_editor_waveform_and_dragging_subtitle_boundary(work_tmp, editor_qapp):
         levels = tuple(-70.0 + 50.0 * ((i % 40) / 39.0) for i in range(400))
         dialog.timeline.set_waveform(EnergyEnvelope(frame_ms=20, db=levels))
         assert len(dialog.timeline._wave_amp) == len(levels)
+        assert len(dialog.timeline._wave_levels) >= 2
         assert 0.0 <= min(dialog.timeline._wave_amp) <= max(dialog.timeline._wave_amp) <= 1.0
         dialog.timeline.resize(520, 112)
         QTest.qWait(20)

@@ -9,6 +9,7 @@ import os
 import re
 import shutil
 import subprocess
+import struct
 import sys
 import threading
 import time
@@ -522,11 +523,22 @@ class EnergyEnvelopeBuilder:
         self._db: list[float] = []
         self._peak: list[float] = []
         self._peak_db = -120.0
+        self._native_builder = None
+        self._native_count = 0
+        if _native is not None and sys.byteorder == "little" and hasattr(_native, "WaveformBuilder"):
+            try:
+                self._native_builder = _native.WaveformBuilder(self.frame_samples)
+            except Exception:
+                self._native_builder = None
 
     def feed(self, data: bytes | bytearray | memoryview) -> int:
         """喂入 little-endian int16 PCM 块，返回本次新完成的帧数。"""
         if not data:
             return 0
+        if self._native_builder is not None:
+            count = int(self._native_builder.feed(data))
+            self._native_count += count
+            return count
         self._pending.extend(data)
         count = len(self._pending) // self._frame_bytes
         if count <= 0:
@@ -542,9 +554,26 @@ class EnergyEnvelopeBuilder:
 
     @property
     def frame_count(self) -> int:
-        return len(self._db)
+        return self._native_count if self._native_builder is not None else len(self._db)
 
     def finish(self) -> EnergyEnvelope | None:
+        if self._native_builder is not None:
+            db_bytes, peak_bytes, active_bytes, count = self._native_builder.finish()
+            if count <= 0:
+                return None
+            db_arr = array("f"); db_arr.frombytes(db_bytes)
+            peak_arr = array("f"); peak_arr.frombytes(peak_bytes)
+            if sys.byteorder != "little":
+                db_arr.byteswap(); peak_arr.byteswap()
+            active = tuple(
+                bool(active_bytes[i // 8] & (1 << (i % 8))) for i in range(count)
+            )
+            return EnergyEnvelope(
+                frame_ms=self.frame_ms,
+                db=tuple(float(v) for v in db_arr),
+                peak=tuple(float(v) for v in peak_arr),
+                active=active,
+            )
         if not self._db:
             return None
         # 尾部不足一帧的字节忽略（小于 20 ms）
@@ -560,7 +589,7 @@ def waveform_cache_file(
 ) -> Path:
     key = f"{os.path.normcase(os.path.abspath(str(media_path)))}|{int(size)}|{int(mtime_ns)}"
     digest = hashlib.sha256(key.encode("utf-8", "surrogatepass")).hexdigest()[:32]
-    return Path(cache_dir) / f"waveform-{digest}.json"
+    return Path(cache_dir) / f"waveform-{digest}.fvwave"
 
 
 def load_waveform_cache(
@@ -568,17 +597,24 @@ def load_waveform_cache(
 ) -> EnergyEnvelope | None:
     path = waveform_cache_file(cache_dir, media_path, size=size, mtime_ns=mtime_ns)
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1:
+        raw = path.read_bytes()
+        if len(raw) < 16 or raw[:8] != b"FVWAVE02":
             return None
-        frame_ms = int(data["frame_ms"])
-        db = tuple(float(v) for v in data["db"])
-        peak = tuple(float(v) for v in data.get("peak", []))
-        active = tuple(bool(v) for v in data.get("active", []))
-        if frame_ms <= 0 or not db or len(peak) != len(db) or len(active) != len(db):
+        frame_ms, count = struct.unpack_from("<II", raw, 8)
+        expected = 16 + count * 8 + (count + 7) // 8
+        if frame_ms <= 0 or count <= 0 or len(raw) != expected:
             return None
-        return EnergyEnvelope(frame_ms=frame_ms, db=db, peak=peak, active=active)
-    except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
+        db_arr = array("f"); db_arr.frombytes(raw[16 : 16 + count * 4])
+        peak_arr = array("f"); peak_arr.frombytes(raw[16 + count * 4 : 16 + count * 8])
+        if sys.byteorder != "little":
+            db_arr.byteswap(); peak_arr.byteswap()
+        active_raw = raw[16 + count * 8 :]
+        active = tuple(bool(active_raw[i // 8] & (1 << (i % 8))) for i in range(count))
+        return EnergyEnvelope(
+            frame_ms=frame_ms, db=tuple(float(v) for v in db_arr),
+            peak=tuple(float(v) for v in peak_arr), active=active,
+        )
+    except (OSError, ValueError, TypeError, struct.error):
         return None
 
 
@@ -593,15 +629,18 @@ def save_waveform_cache(
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
     path = waveform_cache_file(cache_dir, media_path, size=size, mtime_ns=mtime_ns)
-    payload = {
-        "version": 1,
-        "frame_ms": int(envelope.frame_ms),
-        "db": [round(v, 2) for v in envelope.db],
-        "peak": [round(v, 4) for v in envelope.peak],
-        "active": list(envelope.active),
-    }
+    count = len(envelope.db)
+    db_arr = array("f", envelope.db)
+    peak_arr = array("f", envelope.peak if len(envelope.peak) == count else (0.0,) * count)
+    if sys.byteorder != "little":
+        db_arr.byteswap(); peak_arr.byteswap()
+    active = bytearray((count + 7) // 8)
+    for i, flag in enumerate(envelope.active[:count]):
+        if flag:
+            active[i // 8] |= 1 << (i % 8)
+    payload = b"FVWAVE02" + struct.pack("<II", int(envelope.frame_ms), count) + db_arr.tobytes() + peak_arr.tobytes() + bytes(active)
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+    tmp.write_bytes(payload)
     os.replace(tmp, path)
     cleanup_waveform_cache(cache_dir)
     return path
@@ -619,7 +658,7 @@ def cleanup_waveform_cache(
     entries: list[tuple[float, Path]] = []
     removed = 0
     try:
-        candidates = list(directory.glob("waveform-*.json"))
+        candidates = list(directory.glob("waveform-*.fvwave")) + list(directory.glob("waveform-*.json"))
     except OSError:
         return 0
     for path in candidates:

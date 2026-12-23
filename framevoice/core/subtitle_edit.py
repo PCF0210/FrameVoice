@@ -9,6 +9,7 @@ import hashlib
 import json
 import math
 import unicodedata
+from array import array
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -349,6 +350,57 @@ def _evaluate_cue_quality(
     return tuple(issues)
 
 
+def _issues_from_native_metrics(
+    metrics: tuple,
+    *,
+    max_line_chars: int,
+    max_lines: int,
+    min_duration_ms: int,
+    max_duration_ms: int,
+    max_reading_speed: float,
+) -> tuple[SubtitleIssue, ...]:
+    flags, duration, units, wide_width, line_no, first_punct, wide_line = metrics
+    flags = int(flags)
+    issues: list[SubtitleIssue] = []
+    if flags & 1:
+        issues.append(SubtitleIssue("error", "time_invalid", "时间范围无效：结束必须晚于开始"))
+    if flags & 2:
+        issues.append(SubtitleIssue("error", "overlap", "与上一条字幕时间重叠"))
+    if flags & 4:
+        issues.append(SubtitleIssue("error", "empty", "字幕文本为空"))
+    else:
+        if flags & 8:
+            issues.append(SubtitleIssue(
+                "warning", "too_short",
+                f"显示时间过短（{int(duration)} ms，建议至少 {min_duration_ms} ms）",
+            ))
+        if flags & 16:
+            issues.append(SubtitleIssue(
+                "warning", "too_long",
+                f"显示时间过长（{duration / 1000.0:.1f} 秒，建议不超过 {max_duration_ms / 1000.0:g} 秒）",
+            ))
+        if flags & 32 and duration > 0:
+            speed = float(units) / (duration / 1000.0)
+            issues.append(SubtitleIssue(
+                "warning", "fast_reading",
+                f"阅读速度过快（约 {speed:.1f} 字/秒，建议不超过 {max_reading_speed:g} 字/秒）",
+            ))
+        if flags & 64:
+            issues.append(SubtitleIssue(
+                "warning", "too_many_lines", f"超过 {max_lines} 行（当前 {int(line_no)} 行）",
+            ))
+        if flags & 128:
+            issues.append(SubtitleIssue(
+                "warning", "line_too_wide",
+                f"第 {int(wide_line)} 行过宽（{float(wide_width):.1f}/{max_line_chars} 字宽）",
+            ))
+        if flags & 256:
+            issues.append(SubtitleIssue(
+                "warning", "leading_punctuation", f"第 {int(first_punct)} 行以标点开头",
+            ))
+    return tuple(issues)
+
+
 class SubtitleQualityCache:
     """按条缓存质量检查结果；输入编辑时仅重算被修改条及受前一条结束时间影响的条。"""
 
@@ -387,12 +439,57 @@ class SubtitleQualityCache:
         old_results = self._results
         old_errors = self._error_counts
         old_warnings = self._warning_counts
+        # 第一遍快速比较签名，收集真正需要重算的条目
+        computed_sigs: list[tuple[int, int, str, int]] = []
+        prev_ends: list[int] = []
+        changed_indices: list[int] = []
+        prev_scan = -1
+        for i, cue in enumerate(cues):
+            computed_sigs.append((cue.start_ms, cue.end_ms, cue.text, prev_scan))
+            prev_ends.append(prev_scan)
+            if force or i >= len(old_sigs) or old_sigs[i] != computed_sigs[-1]:
+                changed_indices.append(i)
+            if cue.end_ms - cue.start_ms > 0:
+                prev_scan = cue.end_ms
+        native_results: dict[int, tuple[SubtitleIssue, ...]] = {}
+        if changed_indices:
+            try:
+                from .media import _native as native_module
+            except Exception:
+                native_module = None
+            if native_module is not None and hasattr(native_module, "quality_metrics_batch"):
+                try:
+                    texts = [str(cues[i].text) for i in changed_indices]
+                    starts_buf = array("q", (int(cues[i].start_ms) for i in changed_indices)).tobytes()
+                    ends_buf = array("q", (int(cues[i].end_ms) for i in changed_indices)).tobytes()
+                    prev_buf = array("q", (int(prev_ends[i]) for i in changed_indices)).tobytes()
+                    metrics_list = native_module.quality_metrics_batch(
+                        texts, starts_buf, ends_buf, prev_buf,
+                        int(self.max_line_chars), int(self.max_lines),
+                        int(self.min_duration_ms), int(self.max_duration_ms), float(self.max_reading_speed),
+                    )
+                    for idx, metrics in zip(changed_indices, metrics_list):
+                        native_results[idx] = _issues_from_native_metrics(
+                            metrics,
+                            max_line_chars=self.max_line_chars,
+                            max_lines=self.max_lines,
+                            min_duration_ms=self.min_duration_ms,
+                            max_duration_ms=self.max_duration_ms,
+                            max_reading_speed=self.max_reading_speed,
+                        )
+                except Exception:
+                    native_results = {}
         for i, cue in enumerate(cues):
             signature = (cue.start_ms, cue.end_ms, cue.text, prev_end)
-            if not force and i < len(old_sigs) and old_sigs[i] == signature:
+            if i not in changed_indices:
                 issues = old_results[i]
                 error_count = old_errors[i]
                 warning_count = old_warnings[i]
+            elif i in native_results:
+                issues = native_results[i]
+                recomputed += 1
+                error_count = sum(1 for issue in issues if issue.severity == "error")
+                warning_count = len(issues) - error_count
             else:
                 issues = _evaluate_cue_quality(
                     cue, prev_end,

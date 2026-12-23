@@ -213,6 +213,26 @@ def test_quality_cache_recomputes_only_changed_and_neighbor_rows():
     assert cache.error_count == 1
 
 
+def test_native_and_python_quality_checks_produce_same_issue_codes(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None or not hasattr(media_module._native, "quality_metrics_batch"):
+        pytest.skip("C++ native extension not built")
+    cues = [
+        Cue(0, 1800, "正常字幕内容。"),
+        Cue(1900, 2500, "这是非常快的一条字幕"),
+        Cue(2600, 5000, "一二三四五六七八九十一二三四五六七"),
+        Cue(5100, 7000, "，行首标点"),
+        Cue(6900, 9000, "一\n二\n三"),
+        Cue(9500, 11000, "   "),
+    ]
+    native_issues = check_subtitle_quality(cues, max_line_chars=16, max_lines=2)
+    monkeypatch.setattr(media_module, "_native", None)
+    python_issues = check_subtitle_quality(cues, max_line_chars=16, max_lines=2)
+    for native, python in zip(native_issues, python_issues):
+        assert [(i.severity, i.code) for i in native] == [(i.severity, i.code) for i in python]
+
+
 def test_batch_shift_and_resize_respect_boundaries_and_neighbors():
     cues = [Cue(0, 1000, "a"), Cue(1500, 2500, "b"), Cue(3000, 4000, "c"), Cue(5000, 6000, "d")]
     moved = shift_cues(cues, [1, 2], 50, duration_ms=8000)
