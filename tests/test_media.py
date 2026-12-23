@@ -16,6 +16,7 @@ from framevoice.core.media import (
     analyze_energy_envelope,
     detect_silences,
     energy_valleys,
+    energy_envelope_from_pcm,
     load_waveform_cache,
     save_waveform_cache,
     extract_chunk_wav,
@@ -192,6 +193,30 @@ def test_waveform_cache_roundtrip_and_invalidation(work_tmp):
     # 文件大小或修改时间变化后缓存失效
     assert load_waveform_cache(work_tmp / "cache", media, size=124, mtime_ns=456) is None
     assert load_waveform_cache(work_tmp / "cache", media, size=123, mtime_ns=457) is None
+
+
+def test_native_numpy_and_python_waveform_implementations_agree(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None:
+        pytest.skip("C++ native waveform extension not built on this machine")
+    samples = array.array("h")
+    for frame in range(6):
+        amp = 20000 if frame % 3 else 0
+        for i in range(160):
+            samples.append(int(amp * math.sin(2 * math.pi * 220 * (frame * 160 + i) / 8000)))
+    pcm = samples.tobytes()
+    native = energy_envelope_from_pcm(pcm, sample_rate=8000, frame_ms=20)
+    monkeypatch.setattr(media_module, "_native", None)
+    numpy_env = energy_envelope_from_pcm(pcm, sample_rate=8000, frame_ms=20)
+    monkeypatch.setattr(media_module, "_np", None)
+    python_env = energy_envelope_from_pcm(pcm, sample_rate=8000, frame_ms=20)
+    assert len(native.db) == len(numpy_env.db) == len(python_env.db) == 6
+    for a, b, c in zip(native.db, numpy_env.db, python_env.db):
+        assert abs(a - b) < 1e-4 and abs(a - c) < 1e-4
+    for a, b, c in zip(native.peak, numpy_env.peak, python_env.peak):
+        assert abs(a - b) < 1e-5 and abs(a - c) < 1e-5
+    assert native.active == python_env.active == numpy_env.active
 
 
 def test_probe_reports_audio_video_mismatch_and_no_audio(work_tmp):

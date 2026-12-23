@@ -26,6 +26,7 @@
 - **波形缓存与异步加载**：首次打开通过 QProcess 后台解码并缓存波形（按文件路径、大小、修改时间校验），长视频打开不阻塞界面，再次打开同一视频通常近乎即时；文件变化后缓存自动失效重算。
 - **播放辅助工具**：支持 0.5×–2× 倍速、上一条/下一条字幕、逐帧前后移动（约 33 ms）、循环当前选中字幕、播到选中字幕末尾自动暂停以及音量调节。
 - **多格式导出与样式模板**：编辑器“导出为…”（Ctrl+E）支持 SRT、WebVTT（.vtt）、ASS、SSA、LRC、JSON；ASS/SSA 内置“经典白字黑边”“短视频醒目黄字”“电影柔和白字”“简约细边字幕”四套样式模板，可设置字体、字号、颜色、描边、阴影和边距。
+- **虚拟化表格与原生加速**：字幕列表采用 QAbstractTableModel + QTableView 虚拟化模型，只绘制可见行，适合数千到上万条字幕；波形 RMS / 峰值优先使用 C++ MSVC 扩展（native/framevoice_native.cpp，tools/build_native.py 构建），其次使用 NumPy 向量化，最后回退纯 Python，三种实现结果一致。
 - **断点续传**：每个成功片段立即写入本机 SQLite；暂停、失败或意外退出后只补未完成片段，已成功片段不重复请求。
 - **结果不确定保护**：请求已发出但结果未知时标记为 uncertain，不会自动重发；必须由用户确认，并提示可能再次计费。
 - **SRT / TXT 独立记账**：字幕写好但 TXT 导出失败时保留“部分完成”状态，重试只导出文本，不再次调用 ASR。
@@ -141,6 +142,7 @@ python -m pytest
 │  │  ├─ config.py          设置与 Windows DPAPI 密钥存取
 │  │  ├─ constants.py       扩展名、并发与价格常量
 │  │  ├─ paths.py           源码态 / 冻结态资源路径
+│  │  ├─ recent_projects.py 最近字幕项目本机存储
 │  │  └─ security.py        DPAPI 与日志脱敏
 │  ├─ core/                 核心识别逻辑
 │  │  ├─ asr.py             DeepSeek ASR 请求、校验与失败分类
@@ -155,10 +157,12 @@ python -m pytest
 │     ├─ main_window.py     主窗口、任务队列、工作线程
 │     ├─ dialogs.py         设置、使用指南与确认框
 │     ├─ subtitle_editor.py 内置字幕编辑器、视频预览与时间轴联动
+│     ├─ subtitle_table.py  QAbstractTableModel + QTableView 虚拟化字幕表格
 │     ├─ widgets.py         自绘控件、任务卡片与 Toast
 │     └─ theme.py           颜色、字体与 QSS 主题
 ├─ tests/                   自动化测试与本地假 ASR 服务
 ├─ tools/                   评测、预览、打包与烟测工具
+├─ native/                  C++ 波形分析扩展源码
 ├─ assets/                  应用图标与第三方许可证
 ├─ docs/                    当前界面预览与时间轴参考模板
 ├─ 启动字幕助手.bat

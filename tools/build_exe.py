@@ -37,6 +37,13 @@ def main() -> int:
         print("缺少许可证文件：", ", ".join(missing))
         return 2
 
+    # 尽量构建 C++ 波形加速扩展；缺少 MSVC 时应用仍会自动回退到 NumPy / Python。
+    native_builder = ROOT / "tools" / "build_native.py"
+    if native_builder.is_file():
+        native = subprocess.run([sys.executable, str(native_builder)], timeout=120)
+        if native.returncode != 0:
+            print("提示：原生扩展未能构建，打包将使用 NumPy / Python 回退。")
+
     build_root = ROOT / "build"
     workpath = build_root / "pyinstaller"
     distpath = ROOT / "dist"
@@ -50,6 +57,7 @@ def main() -> int:
         "--name", "帧语",
         "--icon", str(ROOT / "assets" / "app.ico"),
         "--add-data", f"{ROOT / 'assets'};assets",
+        "--hidden-import", "framevoice.native.framevoice_native",
         "--add-binary", f"{tools.ffmpeg};assets/bin",
         "--add-binary", f"{tools.ffprobe};assets/bin",
         "--distpath", str(distpath),

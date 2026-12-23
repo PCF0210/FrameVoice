@@ -6,7 +6,7 @@ import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QTableView, QTableWidget
 
 from framevoice.core.subtitle_edit import draft_file_path, parse_srt, save_srt_file
 from framevoice.core.media import EnergyEnvelope
@@ -647,6 +647,28 @@ def test_editor_export_dialog_and_all_formats(work_tmp, editor_qapp):
         bad = work_tmp / "bad.docx"
         assert dialog._export_subtitles_to(bad, "docx") is False
         assert not bad.exists()
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_uses_virtualized_table_model_for_thousands_of_cues(work_tmp, editor_qapp):
+    from framevoice.ui.subtitle_table import SubtitleTableModel
+
+    count = 2500
+    cues = [Cue(i * 120, i * 120 + 100, f"字幕 {i + 1}") for i in range(count)]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=count * 120 + 500)
+    try:
+        assert isinstance(dialog.table, QTableView)
+        assert not isinstance(dialog.table, QTableWidget)
+        assert isinstance(dialog.table.model(), SubtitleTableModel)
+        assert dialog.table.model().rowCount() == count
+        assert dialog.table.model().data(dialog.table.model().index(2499, 3)) == "字幕 2500"
+        # 模型按需提供单元格数据，不为每行每列创建 QTableWidgetItem
+        assert dialog.table.item(2499, 1).text() == "00:04:59,880"
     finally:
         dialog._saved_cues = tuple(dialog.cues)
         dialog._dirty = False

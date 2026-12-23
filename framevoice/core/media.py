@@ -18,6 +18,16 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
+try:
+    import numpy as _np
+except Exception:  # pragma: no cover - 无 NumPy 时保留纯 Python 回退
+    _np = None
+
+try:
+    from ..native import framevoice_native as _native
+except Exception:  # pragma: no cover - 未构建 C++ 扩展时自动回退
+    _native = None
+
 
 class MediaError(Exception):
     pass
@@ -451,6 +461,35 @@ def energy_envelope_from_pcm(
     if sys.byteorder != "little":
         samples.byteswap()
     frame_samples = max(1, int(sample_rate * frame_ms / 1000))
+    if _native is not None and sys.byteorder == "little" and len(samples) >= frame_samples:
+        count = len(samples) // frame_samples
+        levels_native, peaks_native = _native.rms_peak_frames(
+            stdout[: count * frame_samples * 2], frame_samples
+        )
+        levels_tuple = tuple(float(v) for v in levels_native)
+        peaks_tuple = tuple(float(v) for v in peaks_native)
+        peak_db = max(levels_tuple) if levels_tuple else -120.0
+        threshold = max(-60.0, peak_db - 38.0)
+        return EnergyEnvelope(
+            frame_ms=int(frame_ms), db=levels_tuple, peak=peaks_tuple,
+            active=tuple(v >= threshold for v in levels_tuple),
+        )
+    if _np is not None and len(samples) >= frame_samples:
+        # NumPy 向量化：一次完成全部帧的 RMS、真实峰值和 dB 计算。
+        raw = _np.frombuffer(stdout[:usable], dtype="<i2").astype(_np.float32)
+        count = len(raw) // frame_samples
+        frames = raw[: count * frame_samples].reshape(count, frame_samples)
+        rms_values = _np.sqrt(_np.mean(frames * frames, axis=1))
+        levels_arr = 20.0 * _np.log10(_np.maximum(rms_values, 1.0) / 32768.0)
+        peak_values = _np.minimum(1.0, _np.max(_np.abs(frames), axis=1) / 32768.0)
+        peak_db = float(_np.max(levels_arr)) if len(levels_arr) else -120.0
+        threshold = max(-60.0, peak_db - 38.0)
+        return EnergyEnvelope(
+            frame_ms=int(frame_ms),
+            db=tuple(float(v) for v in levels_arr),
+            peak=tuple(float(v) for v in peak_values),
+            active=tuple(bool(v) for v in (levels_arr >= threshold)),
+        )
     levels: list[float] = []
     peaks: list[float] = []
     total = len(samples)

@@ -28,8 +28,6 @@ from PySide6.QtWidgets import (
     QSizePolicy,
     QSlider,
     QSplitter,
-    QTableWidget,
-    QTableWidgetItem,
     QVBoxLayout,
     QWidget,
 )
@@ -80,6 +78,7 @@ from ..core.media import (
     save_waveform_cache,
 )
 from .dialogs import ask_confirm, show_warning
+from .subtitle_table import SubtitleTableModel, SubtitleTableView
 
 
 def _short_text(text: str, limit: int = 60) -> str:
@@ -1137,9 +1136,9 @@ class SubtitleEditorDialog(QDialog):
         self.list_label = QLabel("字幕列表")
         self.list_label.setObjectName("editorSectionLabel")
         lay.addWidget(self.list_label)
-        self.table = QTableWidget(0, 5)
-        self.table.setObjectName("subtitleTable")
-        self.table.setHorizontalHeaderLabels(["#", "开始", "结束", "字幕文本", "检查"])
+        self._table_model = SubtitleTableModel(self, self)
+        self.table = SubtitleTableView()
+        self.table.setModel(self._table_model)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setEditTriggers(
@@ -1161,9 +1160,10 @@ class SubtitleEditorDialog(QDialog):
         self.table.setColumnWidth(1, 114)
         self.table.setColumnWidth(2, 114)
         self.table.setColumnWidth(4, 74)
-        self.table.itemChanged.connect(self._on_table_item_changed)
-        self.table.itemSelectionChanged.connect(self._on_selection_changed)
-        self.table.cellClicked.connect(self._on_table_cell_clicked)
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self._on_selection_changed())
+        self.table.clicked.connect(
+            lambda index: self._on_table_cell_clicked(index.row(), index.column())
+        )
         lay.addWidget(self.table, 1)
 
         self.text_label = QLabel("选中字幕文本（Enter 在光标处拆分，Shift+Enter 换行）")
@@ -1348,27 +1348,7 @@ class SubtitleEditorDialog(QDialog):
     def _refresh_table(self, selected: int | list[int] | None = None) -> None:
         previous_rows = self._selected_rows()
         self._updating_table = True
-        self.table.blockSignals(True)
-        self.table.setRowCount(len(self.cues))
-        for row, cue in enumerate(self.cues):
-            idx_item = QTableWidgetItem(str(row + 1))
-            idx_item.setFlags(idx_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            idx_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            idx_item.setForeground(QBrush(QColor("#8FB0A1")))
-            start_item = QTableWidgetItem(format_timecode(cue.start_ms))
-            end_item = QTableWidgetItem(format_timecode(cue.end_ms))
-            text_item = QTableWidgetItem(cue.text.replace("\n", " / "))
-            text_item.setFlags(text_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            text_item.setToolTip(cue.text)
-            self.table.setItem(row, 0, idx_item)
-            self.table.setItem(row, 1, start_item)
-            self.table.setItem(row, 2, end_item)
-            self.table.setItem(row, 3, text_item)
-            check_item = QTableWidgetItem("")
-            check_item.setFlags(check_item.flags() & ~Qt.ItemFlag.ItemIsEditable)
-            check_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            self.table.setItem(row, 4, check_item)
-        self.table.blockSignals(False)
+        self._table_model.refresh_all()
         self._updating_table = False
         self._refresh_quality()
         duration = self._timeline_duration()
@@ -1388,8 +1368,8 @@ class SubtitleEditorDialog(QDialog):
             self._select_rows(rows, scroll=len(rows) == 1)
         else:
             self._syncing_selection = True
-            self.table.clearSelection()
-            self.table.setCurrentCell(-1, -1)
+            self.table.selectionModel().clearSelection()
+            self.table.selectionModel().clearCurrentIndex()
             self._syncing_selection = False
             self._load_text_editor(-1)
             self.timeline.set_selected([])
@@ -1401,26 +1381,12 @@ class SubtitleEditorDialog(QDialog):
         self._quality_issues = check_subtitle_quality(self.cues, max_line_chars=self.max_line_chars)
         errors = 0
         warnings = 0
-        self._updating_table = True
-        for row, issues in enumerate(self._quality_issues):
-            item = self.table.item(row, 4)
-            if item is None:
-                continue
+        for issues in self._quality_issues:
             error_count = sum(1 for i in issues if i.severity == "error")
             warning_count = len(issues) - error_count
             errors += error_count
             warnings += warning_count
-            if error_count:
-                item.setText(f"✕ {error_count}")
-                item.setForeground(QBrush(QColor("#FF9A94")))
-            elif warning_count:
-                item.setText(f"⚠ {warning_count}")
-                item.setForeground(QBrush(QColor("#F6C16B")))
-            else:
-                item.setText("✓")
-                item.setForeground(QBrush(QColor("#84E8B8")))
-            item.setToolTip("\n".join(issue.message for issue in issues) or "格式正常")
-        self._updating_table = False
+        self._table_model.refresh_quality()
         if errors:
             self.quality_label.setText(f"质量检查：{errors} 个错误 · {warnings} 个警告")
             tone = "danger"
@@ -1465,9 +1431,10 @@ class SubtitleEditorDialog(QDialog):
             QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
         )
         if scroll:
-            item = self.table.item(row, 0)
-            if item is not None:
-                self.table.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+            self.table.scrollTo(
+                self.table.model().index(row, 0),
+                QAbstractItemView.ScrollHint.PositionAtCenter,
+            )
         self._syncing_selection = False
         self._load_text_editor(row)
         self.timeline.set_selected(row)
@@ -1494,9 +1461,10 @@ class SubtitleEditorDialog(QDialog):
         for row in rows:
             model.select(self.table.model().index(row, 0), flags)
         if scroll:
-            item = self.table.item(rows[0], 0)
-            if item is not None:
-                self.table.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+            self.table.scrollTo(
+                self.table.model().index(rows[0], 0),
+                QAbstractItemView.ScrollHint.EnsureVisible,
+            )
         self._syncing_selection = False
         self._load_text_editor(-1)
         self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
@@ -1539,18 +1507,12 @@ class SubtitleEditorDialog(QDialog):
                 break
         old = self._active_index
         self._active_index = idx
-        previous_guard = self._updating_table
-        self._updating_table = True
-        for row in {r for r in (old, idx) if 0 <= r < self.table.rowCount()}:
-            for col in range(self.table.columnCount()):
-                item = self.table.item(row, col)
-                if item is not None:
-                    item.setBackground(QBrush(QColor("#18362D")) if row == idx else QBrush())
-        self._updating_table = previous_guard
+        self._table_model.refresh_background(old, idx)
         if scroll and idx >= 0:
-            item = self.table.item(idx, 0)
-            if item is not None:
-                self.table.scrollToItem(item, QAbstractItemView.ScrollHint.EnsureVisible)
+            self.table.scrollTo(
+                self.table.model().index(idx, 0),
+                QAbstractItemView.ScrollHint.EnsureVisible,
+            )
 
     def _seek_to(self, ms: int) -> None:
         duration = self._timeline_duration()
@@ -1786,16 +1748,13 @@ class SubtitleEditorDialog(QDialog):
         self._sync_actions()
         self._seek_to(self.cues[row].start_ms)
 
-    def _on_table_item_changed(self, item: QTableWidgetItem) -> None:
-        if self._updating_table:
-            return
-        row, col = item.row(), item.column()
+    def _apply_time_edit(self, row: int, col: int, text: str) -> bool:
         if not (0 <= row < len(self.cues)) or col not in (1, 2):
-            return
+            return False
         old = self.cues[row]
         try:
-            start = parse_timecode(self.table.item(row, 1).text()) if self.table.item(row, 1) else old.start_ms
-            end = parse_timecode(self.table.item(row, 2).text()) if self.table.item(row, 2) else old.end_ms
+            parsed = parse_timecode(text)
+            start, end = (parsed, old.end_ms) if col == 1 else (old.start_ms, parsed)
             if end <= start:
                 raise SubtitleEditError("结束时间必须晚于开始时间")
             if row > 0 and start < self.cues[row - 1].end_ms:
@@ -1805,16 +1764,17 @@ class SubtitleEditorDialog(QDialog):
             new_cue = Cue(start, end, old.text)
         except SubtitleEditError as exc:
             self._set_status(f"时间修改无效：{exc}", tone="danger")
-            QTimer.singleShot(0, lambda r=row: self._refresh_table(selected=r))
-            return
+            return False
         if start == old.start_ms and end == old.end_ms:
-            return
+            return True
         self._record_undo()
         self.cues[row] = new_cue
         self._update_dirty_state()
-        self._refresh_table(selected=row)
+        self._table_model.refresh_row(row)
+        self._refresh_quality()
         self._seek_to(new_cue.start_ms)
         self._set_status(f"已更新第 {row + 1} 条时间码", tone="warn" if self._dirty else "muted")
+        return True
 
     def _on_text_changed(self) -> None:
         if self._loading_text:
@@ -1828,12 +1788,7 @@ class SubtitleEditorDialog(QDialog):
             return
         self._record_undo(text_row=row)
         self.cues[row] = Cue(old.start_ms, old.end_ms, new_text)
-        self._updating_table = True
-        item = self.table.item(row, 3)
-        if item is not None:
-            item.setText(new_text.replace("\n", " / "))
-            item.setToolTip(new_text)
-        self._updating_table = False
+        self._table_model.refresh_row(row)
         self.timeline.set_cues(self.cues, self._timeline_duration())
         self._refresh_quality()
         self._update_dirty_state()

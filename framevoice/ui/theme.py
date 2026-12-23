@@ -335,14 +335,14 @@ QSlider#editorSlider::sub-page:horizontal, QSlider#zoomSlider::sub-page:horizont
 QSlider#editorSlider::handle:horizontal, QSlider#zoomSlider::handle:horizontal {
     width: 13px; height: 13px; margin: -4px 0; border-radius: 6px; background: #DFFFC1;
 }
-QTableWidget#subtitleTable {
+QTableView#subtitleTable {
     background-color: #0D1815; alternate-background-color: #101D19;
     color: #DCEBE4; border: 1px solid #21352E; border-radius: 12px;
     gridline-color: #1B2D27; selection-background-color: #244A3D; selection-color: #F4FFF9;
     font-size: 12px; outline: none;
 }
-QTableWidget#subtitleTable::item { padding: 4px 6px; }
-QTableWidget#subtitleTable QHeaderView::section {
+QTableView#subtitleTable::item { padding: 4px 6px; }
+QTableView#subtitleTable QHeaderView::section {
     background-color: #14241F; color: #9BB2A7; border: none; border-bottom: 1px solid #263D35;
     padding: 6px 6px; font-size: 11px; font-weight: 700;
 }
