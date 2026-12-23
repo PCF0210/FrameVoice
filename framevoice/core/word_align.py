@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Sequence
 
+from . import media as _media
 from .media import EnergyEnvelope, EnergyValley, energy_valleys
 from .subtitles import Cue, format_srt_time, spoken_weight
 
@@ -177,6 +178,30 @@ def align_cues_words(
             )
         except Exception:
             valleys = ()
+    native = _media._native
+    if native is not None and hasattr(native, "align_words_cues"):
+        tokenized = [tokenize_spoken_units(cue.text) for cue in cues]
+        raw = native.align_words_cues(
+            [int(cue.start_ms) for cue in cues],
+            [int(cue.end_ms) for cue in cues],
+            [[float(spoken_weight(token)) for token, _start, _end in tokens] for tokens in tokenized],
+            [int(v.time_ms) for v in valleys],
+            int(max_snap_ms),
+        )
+        results: list[CueWordAlignment] = []
+        for cue, tokens, cue_words in zip(cues, tokenized, raw):
+            if not tokens:
+                results.append(CueWordAlignment(cue.start_ms, cue.end_ms, cue.text, ()))
+                continue
+            words = tuple(
+                WordTiming(token, int(start), int(end), char_start, char_end, snapped=bool(snapped))
+                for (token, char_start, char_end), (start, end, snapped) in zip(tokens, cue_words)
+            )
+            results.append(CueWordAlignment(
+                cue.start_ms, cue.end_ms, cue.text, words,
+                sum(1 for word in words if word.snapped),
+            ))
+        return results
     return [_align_cue(cue, valleys, max_snap_ms=int(max_snap_ms)) for cue in cues]
 
 

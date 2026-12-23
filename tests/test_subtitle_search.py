@@ -64,4 +64,4 @@ def test_native_extension_abi_and_version_match_current_python():
         pytest.skip("C++ native extension not built for this Python ABI")
     assert str(media_module._native.native_version()) == media_module.EXPECTED_NATIVE_VERSION
     assert int(media_module._native.native_abi()) == int(sys.hexversion)
-    assert media_module.EXPECTED_NATIVE_VERSION == "1.2.0"
+    assert media_module.EXPECTED_NATIVE_VERSION == "1.3.0"

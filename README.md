@@ -147,9 +147,9 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 
 1. FFmpeg `silencedetect` 检测停顿，分片优先切在停顿位置。
 2. 文本按标点、显示宽度与最大行数排版。
-3. 利用片内停顿修剪头尾静音，在有声区间按口播权重分配时间。
-4. 对连续语音解码 8 kHz PCM，以 20 ms 帧计算 RMS、真实峰值和语音活动。
-5. 将预测边界吸附到附近明显的能量低谷（换气或弱停顿）。
+3. 对连续语音解码 8 kHz PCM，以 20 ms 帧计算 RMS、真实峰值和语音活动，并从能量包络补充 FFmpeg 漏检的短停顿、修剪头尾静音。
+4. 按句末 / 句中标点强度、停顿深度与时长，用动态规划全局匹配字幕边界与停顿；段内语速允许合理波动但保持整体一致，避免说话人忽快忽慢时时间轴整体漂移。
+5. 未被停顿吸附的边界在相邻锚点间按口播权重插值，再吸附到附近的能量低谷（换气或弱停顿）。
 
 “逐词对齐”导出 `framevoice-word-alignment-v1` JSON，拉丁语言按词、中日韩文字按单字估算起止时间。它复用同一套能量低谷启发式，不等同于声学强制对齐模型；需要更高精度时应使用真实样本评测或外部强制对齐方案。
 
@@ -180,10 +180,12 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 
 | 文件 | 职责 |
 | --- | --- |
-| `native/waveform_stats.cpp` | 批量 RMS / 真实峰值、能量低谷检测、流式 PCM 累计器 |
+| `native/waveform_stats.cpp` | 批量 RMS / 真实峰值、能量低谷 / 短停顿检测、流式 PCM 累计器 |
 | `native/waveform_builder.cpp` | 多级峰值 / RMS / 语音活动金字塔 |
 | `native/waveform_render.cpp` | 时间轴波形 RGBA 像素生成 |
 | `native/quality_metrics.cpp` | 字幕质量指标批量计算与字符宽度表 |
+| `native/timeline_align.cpp` | 时间轴停顿候选构建、全局动态规划、边界插值与能量低谷吸附 |
+| `native/word_align.cpp` | 字幕逐词近似对齐批量计算 |
 | `native/search.cpp` | 字幕倒排搜索索引、增量更新和候选行筛选 |
 | `native/module.cpp` | CPython 模块入口、版本与 ABI 导出 |
 

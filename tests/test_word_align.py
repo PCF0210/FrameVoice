@@ -54,3 +54,24 @@ def test_word_alignment_falls_back_to_weighted_without_audio():
     words = alignments[0].words
     assert words[0].start_ms == 100 and words[-1].end_ms == 1100
     assert all(word.end_ms >= word.start_ms for word in words)
+
+
+def test_native_and_python_word_alignment_agree(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None or not hasattr(media_module._native, "align_words_cues"):
+        pytest.skip("C++ native word alignment kernel not built on this machine")
+    levels = [-18.0] * 500
+    for frame in range(10, 490, 17):
+        levels[frame] = -38.0
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    cues = [
+        Cue(0, 4000, "Hello world 你好世界，今天天气不错。"),
+        Cue(4000, 9000, "Automatic speech recognition gives us text without timestamps."),
+        Cue(9000, 9500, ""),
+    ]
+    native = align_cues_words(cues, env)
+    monkeypatch.setattr(media_module, "_native", None)
+    fallback = align_cues_words(cues, env)
+    assert native == fallback
+    assert any(alignment.snapped_boundaries for alignment in native)

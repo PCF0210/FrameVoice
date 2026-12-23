@@ -132,6 +132,24 @@ class EnergyValley:
     db: float
 
 
+@dataclass(frozen=True)
+class EnergyPause:
+    """能量包络中持续低于自适应阈值的低能量段，可捕捉较短的换气停顿。"""
+
+    start_ms: int
+    end_ms: int
+    min_db: float
+    peak_db: float
+
+    @property
+    def duration_ms(self) -> int:
+        return self.end_ms - self.start_ms
+
+    @property
+    def depth_db(self) -> float:
+        return self.peak_db - self.min_db
+
+
 def _find_tool(name: str, explicit: str | None, env_name: str) -> str | None:
     candidate = (explicit or os.environ.get(env_name) or "").strip()
     if candidate:
@@ -742,6 +760,80 @@ def energy_valleys(
         else:
             filtered.append(item)
     return tuple(filtered)
+
+
+def energy_pauses(
+    energy: EnergyEnvelope | None,
+    start_ms: int,
+    end_ms: int,
+    *,
+    min_duration_ms: int = 80,
+    relative_drop_db: float = 36.0,
+    floor_db: float = -62.0,
+    min_depth_db: float = 12.0,
+    deep_duration_ms: int = 20,
+    deep_depth_db: float = 70.0,
+) -> tuple[EnergyPause, ...]:
+    """从能量包络提取低能量停顿段（不依赖 FFmpeg silencedetect）。
+
+    阈值取片段内峰值下降 ``relative_drop_db`` 与 ``floor_db`` 中较高者，
+    以适配不同录制音量。普通停顿需持续 ``min_duration_ms``；极深且短的
+    数字静音（例如 20–60 ms）按 ``deep_duration_ms`` / ``deep_depth_db`` 放宽。
+    结果按时间排序，间隔不超过 40 ms 的相邻低能量段会合并。
+    """
+    if energy is None or not energy.db or energy.frame_ms <= 0:
+        return ()
+    frame = int(energy.frame_ms)
+    levels = energy.db
+    if _native is not None and sys.byteorder == "little" and hasattr(_native, "find_energy_pauses"):
+        raw_doubles = array("d", levels).tobytes()
+        found = _native.find_energy_pauses(
+            raw_doubles, frame, int(start_ms), int(end_ms),
+            int(min_duration_ms), float(relative_drop_db), float(floor_db),
+            float(min_depth_db), int(deep_duration_ms), float(deep_depth_db),
+        )
+        return tuple(EnergyPause(int(s), int(e), float(minimum), float(peak)) for s, e, minimum, peak in found)
+    n = len(levels)
+    f0 = max(0, int(start_ms // frame))
+    f1 = min(n, int(math.ceil(end_ms / frame)))
+    if f1 <= f0:
+        return ()
+    peak_db = max(levels[f0:f1])
+    threshold = max(peak_db - relative_drop_db, floor_db)
+    raw: list[tuple[int, int, float, float]] = []
+    i = f0
+    while i < f1:
+        if levels[i] <= threshold:
+            j = i
+            minimum = float(levels[i])
+            while j + 1 < f1 and levels[j + 1] <= threshold:
+                j += 1
+                minimum = min(minimum, float(levels[j]))
+            s = max(int(start_ms), i * frame)
+            e = min(int(end_ms), (j + 1) * frame)
+            # 包络按帧取整，结尾可能比媒体短不到一帧；若末帧仍在低能量段，
+            # 把这段静音延伸到 end_ms，避免在片尾留下十几毫秒伪“语音”。
+            if j + 1 >= n:
+                e = int(end_ms)
+            dur = e - s
+            depth = peak_db - minimum
+            if (dur >= min_duration_ms and depth >= min_depth_db) or (
+                dur >= deep_duration_ms and depth >= deep_depth_db
+            ):
+                raw.append((s, e, minimum, peak_db))
+            i = j + 1
+        else:
+            i += 1
+    if not raw:
+        return ()
+    merged: list[tuple[int, int, float, float]] = []
+    for s, e, minimum, peak in raw:
+        if merged and s - merged[-1][1] <= 40:
+            ps, pe, pmin, ppeak = merged[-1]
+            merged[-1] = (ps, e, min(pmin, minimum), max(ppeak, peak))
+        else:
+            merged.append((s, e, minimum, peak))
+    return tuple(EnergyPause(s, e, minimum, peak) for s, e, minimum, peak in merged)
 
 
 def plan_chunks(

@@ -3,6 +3,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <tuple>
 #include <vector>
 
 #include "native_util.h"
@@ -104,6 +105,90 @@ static PyObject* find_energy_valleys(PyObject* /*self*/, PyObject* args) {
     return result;
 }
 
+static PyObject* find_energy_pauses(PyObject* /*self*/, PyObject* args) {
+    Py_buffer view;
+    int frame_ms = 0, start_ms = 0, end_ms = 0, min_duration_ms = 80;
+    int deep_duration_ms = 20;
+    double relative_drop_db = 36.0, floor_db = -62.0, min_depth_db = 12.0, deep_depth_db = 70.0;
+    if (!PyArg_ParseTuple(args, "y*iiiidddid", &view, &frame_ms, &start_ms, &end_ms,
+                          &min_duration_ms, &relative_drop_db, &floor_db, &min_depth_db,
+                          &deep_duration_ms, &deep_depth_db)) {
+        return nullptr;
+    }
+    if (frame_ms <= 0) {
+        PyBuffer_Release(&view);
+        return PyList_New(0);
+    }
+    const Py_ssize_t n = view.len / static_cast<Py_ssize_t>(sizeof(double));
+    if (n <= 0) {
+        PyBuffer_Release(&view);
+        return PyList_New(0);
+    }
+    const auto* levels = static_cast<const double*>(view.buf);
+    const long long f0_ll = start_ms >= 0 ? static_cast<long long>(start_ms) / frame_ms : 0;
+    const int f0 = static_cast<int>(std::max<long long>(0, f0_ll));
+    const int f1 = static_cast<int>(std::min<long long>(
+        n, static_cast<long long>(std::ceil(static_cast<double>(end_ms) / static_cast<double>(frame_ms)))));
+    if (f1 <= f0) {
+        PyBuffer_Release(&view);
+        return PyList_New(0);
+    }
+    double peak_db = levels[f0];
+    for (int i = f0 + 1; i < f1; ++i) peak_db = std::max(peak_db, levels[i]);
+    const double threshold = std::max(peak_db - relative_drop_db, floor_db);
+    std::vector<std::tuple<int, int, double, double>> raw;
+    int i = f0;
+    while (i < f1) {
+        if (levels[i] <= threshold) {
+            int j = i;
+            double minimum = levels[i];
+            while (j + 1 < f1 && levels[j + 1] <= threshold) {
+                ++j;
+                minimum = std::min(minimum, levels[j]);
+            }
+            int s = std::max(start_ms, i * frame_ms);
+            int e = std::min(end_ms, (j + 1) * frame_ms);
+            if (j + 1 >= n) e = end_ms;
+            const int dur = e - s;
+            const double depth = peak_db - minimum;
+            if ((dur >= min_duration_ms && depth >= min_depth_db)
+                || (dur >= deep_duration_ms && depth >= deep_depth_db)) {
+                raw.emplace_back(s, e, minimum, peak_db);
+            }
+            i = j + 1;
+        } else {
+            ++i;
+        }
+    }
+    PyBuffer_Release(&view);
+    std::vector<std::tuple<int, int, double, double>> merged;
+    for (const auto& item : raw) {
+        const int s = std::get<0>(item);
+        const int e = std::get<1>(item);
+        const double minimum = std::get<2>(item);
+        const double peak = std::get<3>(item);
+        if (!merged.empty() && s - std::get<1>(merged.back()) <= 40) {
+            auto& last = merged.back();
+            last = std::make_tuple(std::get<0>(last), e, std::min(std::get<2>(last), minimum), std::max(std::get<3>(last), peak));
+        } else {
+            merged.emplace_back(s, e, minimum, peak);
+        }
+    }
+    PyObject* result = PyList_New(static_cast<Py_ssize_t>(merged.size()));
+    if (!result) return nullptr;
+    for (size_t k = 0; k < merged.size(); ++k) {
+        PyObject* item = Py_BuildValue("(iidd)",
+                                       std::get<0>(merged[k]), std::get<1>(merged[k]),
+                                       std::get<2>(merged[k]), std::get<3>(merged[k]));
+        if (!item) {
+            Py_DECREF(result);
+            return nullptr;
+        }
+        PyList_SET_ITEM(result, static_cast<Py_ssize_t>(k), item);
+    }
+    return result;
+}
+
 static PyObject* rms_peak_frames(PyObject* /*self*/, PyObject* args) {
     Py_buffer view;
     Py_ssize_t frame_samples = 0;
@@ -160,4 +245,5 @@ static PyObject* rms_peak_frames(PyObject* /*self*/, PyObject* args) {
 
 PyObject* fv_build_waveform_pyramid(PyObject* self, PyObject* args) { return build_waveform_pyramid(self, args); }
 PyObject* fv_find_energy_valleys(PyObject* self, PyObject* args) { return find_energy_valleys(self, args); }
+PyObject* fv_find_energy_pauses(PyObject* self, PyObject* args) { return find_energy_pauses(self, args); }
 PyObject* fv_rms_peak_frames(PyObject* self, PyObject* args) { return rms_peak_frames(self, args); }

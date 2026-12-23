@@ -18,6 +18,7 @@ from framevoice.core.media import (
     Pause,
     analyze_energy_envelope,
     detect_silences,
+    energy_pauses,
     energy_valleys,
     energy_envelope_from_pcm,
     cleanup_waveform_cache,
@@ -180,6 +181,43 @@ def test_energy_valleys_synthetic_levels():
     assert [v.time_ms for v in valleys] == [2510, 5210, 7610]
     assert energy_valleys(None, 0, 10000) == ()
     assert energy_valleys(env, 0, 30) == ()
+
+
+def test_energy_pauses_extracts_short_and_deep_low_runs():
+    levels = [-16.0] * 400
+    for frame in range(50, 60):  # 200 ms 普通短停顿
+        levels[frame] = -65.0
+    for frame in (200, 201):  # 40 ms 极深数字静音（低能量 + 大落差）
+        levels[frame] = -90.0
+    levels[399] = -90.0  # 末帧低能量，用于验证片尾按实际时长延伸
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    gaps = energy_pauses(env, 0, 8015)
+    assert [(g.start_ms, g.end_ms) for g in gaps] == [(1000, 1200), (4000, 4040), (7980, 8015)]
+    assert gaps[0].duration_ms == 200 and gaps[0].depth_db == pytest.approx(49.0)
+    # 单帧浅谷不属于停顿，避免把普通能量低谷误当静音。
+    shallow = [-18.0] * 100
+    shallow[50] = -45.0
+    assert energy_pauses(EnergyEnvelope(frame_ms=20, db=tuple(shallow)), 0, 2000) == ()
+    assert energy_pauses(None, 0, 2000) == ()
+    assert energy_pauses(env, 500, 500) == ()
+
+
+def test_native_and_python_energy_pause_detection_agree(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None or not hasattr(media_module._native, "find_energy_pauses"):
+        pytest.skip("C++ native waveform extension not built on this machine")
+    levels = [-16.0] * 400
+    for frame in range(50, 60):
+        levels[frame] = -65.0
+    for frame in (200, 201):
+        levels[frame] = -90.0
+    levels[399] = -90.0
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    native = energy_pauses(env, 0, 8015)
+    monkeypatch.setattr(media_module, "_native", None)
+    python_result = energy_pauses(env, 0, 8015)
+    assert native == python_result and native
 
 
 def test_native_and_python_energy_valley_detection_agree(monkeypatch):

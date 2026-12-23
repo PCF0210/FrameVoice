@@ -59,6 +59,16 @@ def main() -> int:
     if not callable(module.WaveformBuilder):
         print("WaveformBuilder 未导出", file=sys.stderr)
         return 1
+    for name in (
+        "find_energy_pauses",
+        "timeline_build_candidates",
+        "timeline_match_pauses",
+        "timeline_reconstruct",
+        "align_words_cues",
+    ):
+        if not callable(getattr(module, name, None)):
+            print(f"{name} 未导出", file=sys.stderr)
+            return 1
 
     digest = hashlib.sha256(output.read_bytes()).hexdigest()
     metadata = {

@@ -113,6 +113,53 @@ def test_silence_aware_snaps_boundaries_to_energy_valleys_without_hard_pauses():
     assert [c.text for c in snapped] == [b.text for b in blocks]
 
 
+def test_silence_aware_uses_energy_pauses_without_hard_pauses():
+    levels = [-16.0] * 300
+    for frame in range(50, 60):   # 1000..1200 ms
+        levels[frame] = -65.0
+    for frame in range(200, 210):  # 4000..4200 ms
+        levels[frame] = -65.0
+    energy = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    blocks = [
+        TextBlock("第一句话。", 4), TextBlock("第二句话。", 4), TextBlock("第三句话。", 4),
+    ]
+    cues = SilenceAwareAligner().align_blocks(
+        blocks, chunk_start_ms=0, chunk_end_ms=6000, pauses=[], energy=energy,
+    )
+    assert [(c.start_ms, c.end_ms) for c in cues] == [(0, 1000), (1200, 4000), (4200, 6000)]
+    assert [c.text for c in cues] == [b.text for b in blocks]
+
+
+def test_silence_aware_globally_assigns_pauses_under_rate_variation():
+    # 第一段明显更慢：整段按权重外推的边界会落在 3833ms，离真实停顿 2167ms，
+    # 旧式单边界就近吸附够不到；全局 DP 会把两条边界都对齐到真实停顿。
+    blocks = [
+        TextBlock("第一句话。", 10), TextBlock("第二句话。", 10), TextBlock("第三句话。", 10),
+    ]
+    cues = SilenceAwareAligner().align_blocks(
+        blocks, chunk_start_ms=0, chunk_end_ms=12_000,
+        pauses=[Pause(6000, 6300), Pause(8300, 8500)],
+    )
+    assert [(c.start_ms, c.end_ms) for c in cues] == [(0, 6000), (6300, 8300), (8500, 12000)]
+
+
+def test_silence_aware_splits_merged_cue_at_short_sentence_pause():
+    text = "第一句话，第二句话，第三句话。"
+    aligner = SilenceAwareAligner()
+    merged = aligner.align(text, chunk_start_ms=0, chunk_end_ms=10_000, pauses=[])
+    assert len(merged) == 1
+    cues = aligner.align(
+        text, chunk_start_ms=0, chunk_end_ms=10_000,
+        pauses=[Pause(3200, 3800)], max_line_chars=16, max_lines=2,
+    )
+    assert len(cues) == 3
+    assert (cues[0].start_ms, cues[0].end_ms) == (0, 3200)
+    assert (cues[1].start_ms, cues[1].end_ms) == (3800, 6900)
+    assert (cues[2].start_ms, cues[2].end_ms) == (6900, 10_000)
+    assert [unwrap_wrapped_lines(c.text) for c in cues] == ["第一句话，", "第二句话，", "第三句话。"]
+    assert_valid(cues, 0, 10_000)
+
+
 def test_silence_aware_falls_back_when_fragmented_noise():
     class Fragmented(SilenceAwareAligner):
         min_fragment_limit = 3
@@ -139,6 +186,35 @@ def test_silence_aware_is_deterministic_and_valid_for_mixed_text():
         for p in pauses:
             if p.end_ms - p.start_ms >= 1000:
                 assert not (cue.start_ms <= p.start_ms and cue.end_ms >= p.end_ms)
+
+
+def test_native_and_python_timeline_alignment_agree(monkeypatch):
+    import framevoice.core.media as media_module
+
+    if media_module._native is None or not hasattr(media_module._native, "timeline_match_pauses"):
+        pytest.skip("C++ native timeline extension not built on this machine")
+    levels = [-18.0] * 1000
+    for frame in range(120, 140):  # 2400..2800 ms 能量短停顿
+        levels[frame] = -62.0
+    for frame in range(360, 370):  # 7200..7400 ms 能量短停顿
+        levels[frame] = -55.0
+    for frame in (220, 520, 800):
+        levels[frame] = -42.0
+    env = EnergyEnvelope(frame_ms=20, db=tuple(levels))
+    text = "第一句话。第二句话！第三句话？第四句话。第五句话。"
+    pauses = [Pause(1000, 1300), Pause(9000, 9800)]
+    aligner = SilenceAwareAligner()
+    native_cues = aligner.align(
+        text, chunk_start_ms=0, chunk_end_ms=20_000,
+        pauses=pauses, max_line_chars=6, max_lines=1, energy=env,
+    )
+    monkeypatch.setattr(media_module, "_native", None)
+    fallback_cues = aligner.align(
+        text, chunk_start_ms=0, chunk_end_ms=20_000,
+        pauses=pauses, max_line_chars=6, max_lines=1, energy=env,
+    )
+    assert native_cues == fallback_cues
+    assert len(native_cues) == 5
 
 
 def test_get_aligner_unknown_raises():
