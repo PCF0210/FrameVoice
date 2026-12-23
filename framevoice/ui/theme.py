@@ -299,7 +299,12 @@ QLabel#editorFileLabel {
 }
 QLabel#editorCountLabel { color: #BDF475; font-size: 12px; font-weight: 700; }
 QLabel#editorSectionLabel { color: #E5F1EB; font-size: 13px; font-weight: 700; }
+QLabel#editorGroupLabel { color: #8FAEA0; font-size: 11px; font-weight: 700; }
 QLabel#editorHint { color: #789087; font-size: 11px; }
+QLabel#editorCountPill {
+    color: #A8C4B8; background-color: #13231E; border: 1px solid #263D35;
+    border-radius: 8px; padding: 3px 7px; font-size: 11px;
+}
 QLabel#editorMediaHint { color: #819B90; font-size: 11px; }
 QLabel#editorTimeLabel { color: #D8E9E1; font-size: 12px; font-family: Consolas, "Cascadia Mono", monospace; }
 QLabel#editorStatus { color: #8DA69A; font-size: 12px; }
@@ -317,14 +322,36 @@ QLabel#editorIssueLabel[tone="ok"] { color: #84E8B8; }
 QFrame#videoPanel {
     background-color: #050A09; border: 1px solid #21352E; border-radius: 15px;
 }
+QFrame#editorCommandCard, QFrame#editorEditPanel {
+    background-color: #0D1915; border: 1px solid #20362E; border-radius: 13px;
+}
+QFrame#editorBatchBar {
+    background-color: #10241D; border: 1px solid #2A5142; border-radius: 11px;
+}
+QFrame#editorTransportBar, QFrame#editorDetailCard {
+    background-color: #0B1512; border: 1px solid #1D322A; border-radius: 11px;
+}
+QFrame#editorToolbarSep { background-color: #294238; border: none; margin: 2px 1px; }
+QFrame#taskProgressPanel {
+    background-color: #10211B; border: 1px solid #294B3E; border-radius: 10px;
+}
 QVideoWidget#videoPreview { background-color: #030605; border-radius: 14px; }
 QLabel#videoPlaceholder { color: #6F887E; font-size: 14px; line-height: 150%; }
+QPushButton[class="editorHeaderTool"] {
+    color: #9EB8AC; background-color: transparent; border: 1px solid #294038;
+    border-radius: 8px; padding: 4px 8px; font-size: 11px; font-weight: 600;
+}
+QPushButton[class="editorHeaderTool"]:hover { color: #E9FFF5; background-color: #162820; border-color: #426452; }
+QPushButton[class="editorHeaderTool"]:disabled { color: #4F655C; border-color: #1B2C26; }
 QPushButton[class="editorTool"] {
-    color: #C9DAD1; background-color: #14231E; border: 1px solid #294038;
-    border-radius: 9px; padding: 6px 10px; font-size: 12px; font-weight: 600;
+    color: #C9DAD1; background-color: #14231E; border: 1px solid #263E35;
+    border-radius: 8px; padding: 5px 9px; font-size: 12px; font-weight: 600;
 }
 QPushButton[class="editorTool"]:hover { color: #F1FFF8; background-color: #1C3129; border-color: #436251; }
 QPushButton[class="editorTool"]:disabled { color: #52665D; background-color: #101A17; border-color: #1A2B25; }
+QPushButton[class="editorTool"][role="danger"]:hover {
+    color: #FFD4CF; background-color: #3A211F; border-color: #99574E;
+}
 QPushButton#editorPlayButton {
     color: #07130F; font-size: 12px; font-weight: 700; padding: 6px 12px;
     border-radius: 9px; background: qlineargradient(x1:0, y1:0, x2:1, y2:1, stop:0 #C9F887, stop:1 #70E7C0);
@@ -335,6 +362,11 @@ QSlider#editorSlider::sub-page:horizontal, QSlider#zoomSlider::sub-page:horizont
 QSlider#editorSlider::handle:horizontal, QSlider#zoomSlider::handle:horizontal {
     width: 13px; height: 13px; margin: -4px 0; border-radius: 6px; background: #DFFFC1;
 }
+QProgressBar#editorTaskProgress {
+    background-color: #0A1411; border: 1px solid #29463A; border-radius: 6px;
+    color: #DDF5EA; font-size: 10px; text-align: center; min-height: 12px; max-height: 14px;
+}
+QProgressBar#editorTaskProgress::chunk { background-color: #6FE7C0; border-radius: 5px; }
 QTableView#subtitleTable {
     background-color: #0D1815; alternate-background-color: #101D19;
     color: #DCEBE4; border: 1px solid #21352E; border-radius: 12px;
@@ -364,6 +396,7 @@ QComboBox#playbackSpeed QAbstractItemView, QComboBox#exportCombo QAbstractItemVi
     selection-background-color: #2E6B58; selection-color: #F4FFF9; outline: none;
 }
 QSplitter::handle { background-color: #172A24; width: 4px; border-radius: 2px; }
+QSplitter#editorDetailSplitter::handle:vertical { height: 5px; background-color: #172A24; border-radius: 2px; margin: 0px 86px; }
 QLabel#toast {
     background-color: #1A2B25; color: #E7F6EE; border: 1px solid #355348;
     border-radius: 12px; padding: 9px 16px; font-size: 12px;

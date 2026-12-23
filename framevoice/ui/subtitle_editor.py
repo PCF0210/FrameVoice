@@ -149,7 +149,7 @@ _EDITOR_STATIC_EN = {
     "与下一条合并": "Merge with next",
     "撤销": "Undo",
     "重做": "Redo",
-    "查找替换": "Find & replace",
+    "查找替换": "Find / replace",
     "导入字幕…": "Import subtitles…",
     "导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销": "Import an SRT, VTT, ASS/SSA, LRC or JSON subtitle into this editor; undo with Ctrl+Z",
     "一键修复": "Auto-fix",
@@ -1361,8 +1361,8 @@ class SubtitleEditorDialog(QDialog):
     # ------------------------------------------------------------------ UI
     def _build_ui(self, *, is_video: bool, enable_media: bool) -> None:
         root = QVBoxLayout(self)
-        root.setContentsMargins(18, 14, 18, 14)
-        root.setSpacing(10)
+        root.setContentsMargins(18, 12, 18, 12)
+        root.setSpacing(8)
 
         header = QHBoxLayout()
         header.setSpacing(10)
@@ -1375,13 +1375,13 @@ class SubtitleEditorDialog(QDialog):
         file_label.setToolTip(str(self.srt_path))
         header.addWidget(file_label)
         self.btn_open_project = QPushButton(tr("打开项目", "Open project"))
-        self.btn_open_project.setProperty("class", "editorTool")
+        self.btn_open_project.setProperty("class", "editorHeaderTool")
         self.btn_open_project.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_open_project.setToolTip(tr("打开 .fvproj 项目文件并恢复字幕、样式、翻译缓存与对齐结果", "Open a .fvproj project and restore subtitles, style, translation cache and alignment"))
         self.btn_open_project.clicked.connect(self._open_project_dialog)
         header.addWidget(self.btn_open_project)
         self.btn_save_project = QPushButton(tr("保存项目", "Save project"))
-        self.btn_save_project.setProperty("class", "editorTool")
+        self.btn_save_project.setProperty("class", "editorHeaderTool")
         self.btn_save_project.setCursor(Qt.CursorShape.PointingHandCursor)
         self.btn_save_project.setToolTip(tr("保存为 .fvproj 项目文件（Ctrl+Shift+S）", "Save as a .fvproj project file (Ctrl+Shift+S)"))
         self.btn_save_project.clicked.connect(self._save_project_dialog)
@@ -1392,8 +1392,24 @@ class SubtitleEditorDialog(QDialog):
         header.addWidget(self.count_label)
         root.addLayout(header)
 
+        command_card = QFrame()
+        command_card.setObjectName("editorCommandCard")
+        command_layout = QVBoxLayout(command_card)
+        command_layout.setContentsMargins(10, 7, 10, 7)
+        command_layout.setSpacing(6)
+
+        def add_separator(layout: QHBoxLayout) -> None:
+            line = QFrame()
+            line.setObjectName("editorToolbarSep")
+            line.setFrameShape(QFrame.Shape.VLine)
+            line.setFixedHeight(20)
+            layout.addWidget(line)
+
         toolbar = QHBoxLayout()
-        toolbar.setSpacing(6)
+        toolbar.setSpacing(5)
+        edit_group = QLabel(tr("编辑", "Edit"))
+        edit_group.setObjectName("editorGroupLabel")
+        toolbar.addWidget(edit_group)
         self.btn_add = QPushButton("＋ 新字幕")
         self.btn_add.setToolTip("在当前播放位置附近的空隙插入一条字幕")
         self.btn_delete = QPushButton("删除")
@@ -1406,22 +1422,36 @@ class SubtitleEditorDialog(QDialog):
         self.btn_import.setToolTip("导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销")
         self.btn_fix = QPushButton("一键修复")
         self.btn_fix.setToolTip("自动修复空字幕、行首标点、超宽换行、时间重叠、过短/过长与阅读速度问题（可撤销）")
-        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge, self.btn_undo, self.btn_redo, self.btn_find, self.btn_import, self.btn_fix):
+        self.btn_delete.setProperty("role", "danger")
+        for btn in (self.btn_add, self.btn_delete, self.btn_split, self.btn_merge):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            toolbar.addWidget(btn)
+        add_separator(toolbar)
+        for btn in (self.btn_undo, self.btn_redo):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            toolbar.addWidget(btn)
+        add_separator(toolbar)
+        for btn in (self.btn_find, self.btn_import, self.btn_fix):
             btn.setProperty("class", "editorTool")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             toolbar.addWidget(btn)
         toolbar.addStretch(1)
-        self.sync_txt_check = QCheckBox("同步更新 TXT 稿（如存在）")
-        self.sync_txt_check.setChecked(self._sync_txt_default)
-        self.sync_txt_check.setToolTip("勾选后，保存字幕时同步导出或更新同名 TXT 文稿。")
-        toolbar.addWidget(self.sync_txt_check)
-        root.addLayout(toolbar)
+        command_layout.addLayout(toolbar)
 
-        batch_row = QHBoxLayout()
-        batch_row.setSpacing(6)
+        self.batch_bar = QFrame()
+        self.batch_bar.setObjectName("editorBatchBar")
+        batch_row = QHBoxLayout(self.batch_bar)
+        batch_row.setContentsMargins(10, 5, 10, 5)
+        batch_row.setSpacing(5)
         batch_label = QLabel("批量操作")
-        batch_label.setObjectName("editorHint")
+        batch_label.setObjectName("editorGroupLabel")
         batch_row.addWidget(batch_label)
+        self.batch_count_label = QLabel()
+        self.batch_count_label.setObjectName("editorHint")
+        batch_row.addWidget(self.batch_count_label)
+        add_separator(batch_row)
         self.btn_batch_left = QPushButton("整体前移 50ms")
         self.btn_batch_right = QPushButton("整体后移 50ms")
         self.btn_extend = QPushButton("延长 50ms")
@@ -1433,15 +1463,12 @@ class SubtitleEditorDialog(QDialog):
             btn.setToolTip("在表格中按住 Ctrl 或 Shift 可多选字幕，再执行批量操作")
             batch_row.addWidget(btn)
         batch_row.addStretch(1)
-        selection_hint = QLabel("Ctrl / Shift 多选")
-        selection_hint.setObjectName("editorHint")
-        batch_row.addWidget(selection_hint)
-        root.addLayout(batch_row)
+        self.batch_bar.setVisible(False)
 
         tool_row = QHBoxLayout()
-        tool_row.setSpacing(6)
+        tool_row.setSpacing(5)
         tool_label = QLabel("字幕工具")
-        tool_label.setObjectName("editorHint")
+        tool_label.setObjectName("editorGroupLabel")
         tool_row.addWidget(tool_label)
         self.btn_word_align = QPushButton("逐词对齐…")
         self.btn_word_align.setToolTip("结合音频能量低谷估算每个词 / 汉字的起止时间，并导出逐词 JSON（近似对齐）")
@@ -1449,15 +1476,17 @@ class SubtitleEditorDialog(QDialog):
         self.btn_translate.setToolTip("调用已配置的 API 将字幕翻译为其他语言，可生成双语字幕（可撤销）")
         self.btn_burn = QPushButton("烧录字幕…")
         self.btn_burn.setToolTip("把当前字幕与样式永久烧录进视频画面，导出新的 MP4（不修改源视频）")
-        for btn in (self.btn_word_align, self.btn_translate, self.btn_burn):
+        self.btn_video_edit = QPushButton("视频剪辑…")
+        self.btn_video_edit.setToolTip("按入点/出点导出视频片段，或删除中间区间并拼接，可同步裁切字幕")
+        self.btn_video_edit.clicked.connect(self._open_video_clip_dialog)
+        for btn in (self.btn_translate, self.btn_burn, self.btn_word_align, self.btn_video_edit):
             btn.setProperty("class", "editorTool")
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             tool_row.addWidget(btn)
         tool_row.addStretch(1)
-        word_note = QLabel("逐词对齐为音频启发式估算 · 原文件不会被覆盖")
-        word_note.setObjectName("editorHint")
-        tool_row.addWidget(word_note)
-        root.addLayout(tool_row)
+        command_layout.addLayout(tool_row)
+        root.addWidget(command_card)
+        root.addWidget(self.batch_bar)
 
         self.task_panel = QFrame()
         self.task_panel.setObjectName("taskProgressPanel")
@@ -1505,9 +1534,10 @@ class SubtitleEditorDialog(QDialog):
         self.edit_panel = self._build_edit_panel()
         splitter.addWidget(self.preview_panel)
         splitter.addWidget(self.edit_panel)
+        self.edit_panel.setMinimumWidth(460)
         splitter.setStretchFactor(0, 5)
-        splitter.setStretchFactor(1, 4)
-        splitter.setSizes([670, 540])
+        splitter.setStretchFactor(1, 5)
+        splitter.setSizes([620, 570])
         root.addWidget(splitter, 1)
 
         self.timeline = SubtitleTimelineWidget()
@@ -1517,8 +1547,12 @@ class SubtitleEditorDialog(QDialog):
         self.timeline.boundaryCommitted.connect(self._commit_boundary_drag)
         timeline_header = QHBoxLayout()
         timeline_header.setSpacing(6)
-        timeline_title = QLabel("字幕时间轴与音频波形（拖动两端手柄微调边界）")
+        timeline_title = QLabel(tr("字幕时间轴", "Subtitle timeline"))
         timeline_title.setObjectName("editorSectionLabel")
+        timeline_title.setToolTip(tr(
+            "显示音频波形和语音活动带；拖动字幕块两端手柄微调边界，Ctrl+滚轮缩放",
+            "Shows the audio waveform and speech activity; drag cue handles to fine-tune boundaries; Ctrl+wheel zooms",
+        ))
         timeline_header.addWidget(timeline_title)
         timeline_header.addStretch(1)
         zoom_caption = QLabel("缩放")
@@ -1565,12 +1599,10 @@ class SubtitleEditorDialog(QDialog):
         self.status_label.setObjectName("editorStatus")
         self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
-        self.btn_video_edit = QPushButton("视频剪辑…")
-        self.btn_video_edit.setProperty("class", "editorTool")
-        self.btn_video_edit.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.btn_video_edit.setToolTip("按入点/出点导出视频片段，或删除中间区间并拼接，可同步裁切字幕")
-        self.btn_video_edit.clicked.connect(self._open_video_clip_dialog)
-        footer.addWidget(self.btn_video_edit)
+        self.sync_txt_check = QCheckBox("同步更新 TXT 稿（如存在）")
+        self.sync_txt_check.setChecked(self._sync_txt_default)
+        self.sync_txt_check.setToolTip("勾选后，保存字幕时同步导出或更新同名 TXT 文稿。")
+        footer.addWidget(self.sync_txt_check)
         self.btn_export = QPushButton("导出为…")
         self.btn_export.setProperty("class", "editorTool")
         self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1593,12 +1625,12 @@ class SubtitleEditorDialog(QDialog):
     def _build_preview_panel(self, *, is_video: bool, enable_media: bool) -> QWidget:
         panel = QWidget()
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(0, 0, 8, 0)
-        lay.setSpacing(8)
+        lay.setContentsMargins(0, 0, 6, 0)
+        lay.setSpacing(6)
 
         self.video_frame = QFrame()
         self.video_frame.setObjectName("videoPanel")
-        self.video_frame.setMinimumHeight(300)
+        self.video_frame.setMinimumHeight(240)
         frame_lay = QVBoxLayout(self.video_frame)
         frame_lay.setContentsMargins(0, 0, 0, 0)
         frame_lay.setSpacing(0)
@@ -1608,7 +1640,7 @@ class SubtitleEditorDialog(QDialog):
             assert QVideoWidget is not None
             self._video_widget = QVideoWidget(self.video_frame)
             self._video_widget.setObjectName("videoPreview")
-            self._video_widget.setMinimumHeight(290)
+            self._video_widget.setMinimumHeight(220)
             frame_lay.addWidget(self._video_widget, 1)
         else:
             placeholder = QLabel()
@@ -1628,13 +1660,19 @@ class SubtitleEditorDialog(QDialog):
 
         self.media_hint = QLabel()
         self.media_hint.setObjectName("editorMediaHint")
-        self.media_hint.setWordWrap(True)
+        self.media_hint.setWordWrap(False)
         if self.media_path is not None:
             self.media_hint.setText(tr("预览：{name}", "Preview: {name}", name=self.media_path.name))
             self.media_hint.setToolTip(str(self.media_path))
         else:
             self.media_hint.setText("没有可用的媒体路径，仅编辑字幕")
-        lay.addWidget(self.media_hint)
+
+        controls_frame = QFrame()
+        controls_frame.setObjectName("editorTransportBar")
+        controls_layout = QVBoxLayout(controls_frame)
+        controls_layout.setContentsMargins(10, 7, 10, 7)
+        controls_layout.setSpacing(5)
+        controls_layout.addWidget(self.media_hint)
 
         control_row = QHBoxLayout()
         control_row.setSpacing(8)
@@ -1658,14 +1696,14 @@ class SubtitleEditorDialog(QDialog):
         self.time_slider.sliderReleased.connect(self._on_slider_released)
         self.time_slider.valueChanged.connect(self._on_slider_value_changed)
         control_row.addWidget(self.time_slider, 1)
-        lay.addLayout(control_row)
+        controls_layout.addLayout(control_row)
 
         assist_row = QHBoxLayout()
         assist_row.setSpacing(5)
-        self.btn_prev_cue = QPushButton("◀ 上一条")
-        self.btn_next_cue = QPushButton("下一条 ▶")
-        self.btn_frame_back = QPushButton("◀ 帧")
-        self.btn_frame_forward = QPushButton("帧 ▶")
+        self.btn_prev_cue = QPushButton(tr("◀ 上条", "◀ Prev"))
+        self.btn_next_cue = QPushButton(tr("下条 ▶", "Next ▶"))
+        self.btn_frame_back = QPushButton(tr("−1帧", "−1f"))
+        self.btn_frame_forward = QPushButton(tr("+1帧", "+1f"))
         self.btn_prev_cue.setToolTip("跳到上一条字幕开头")
         self.btn_next_cue.setToolTip("跳到下一条字幕开头")
         self.btn_frame_back.setToolTip("后退约 1 帧（33 ms）")
@@ -1681,13 +1719,13 @@ class SubtitleEditorDialog(QDialog):
         self.speed_combo.setToolTip("播放速度")
         self.speed_combo.setFixedWidth(68)
         assist_row.addWidget(self.speed_combo)
-        self.loop_check = QCheckBox("循环本条")
+        self.loop_check = QCheckBox(tr("循环", "Loop"))
         self.loop_check.setToolTip("循环播放当前选中的字幕时间段")
         assist_row.addWidget(self.loop_check)
-        self.auto_pause_check = QCheckBox("播完本条暂停")
+        self.auto_pause_check = QCheckBox(tr("本条暂停", "Pause end"))
         self.auto_pause_check.setToolTip("播放到当前选中字幕的结束时间时自动暂停")
         assist_row.addWidget(self.auto_pause_check)
-        vol_label = QLabel("音量")
+        vol_label = QLabel(tr("音量", "Vol"))
         vol_label.setObjectName("editorHint")
         assist_row.addWidget(vol_label)
         self.volume_slider = QSlider(Qt.Orientation.Horizontal)
@@ -1697,7 +1735,7 @@ class SubtitleEditorDialog(QDialog):
         self.volume_slider.setFixedWidth(62)
         assist_row.addWidget(self.volume_slider)
         assist_row.addStretch(1)
-        lay.addLayout(assist_row)
+        controls_layout.addLayout(assist_row)
         self.btn_prev_cue.clicked.connect(lambda: self._goto_adjacent_cue(-1))
         self.btn_next_cue.clicked.connect(lambda: self._goto_adjacent_cue(1))
         self.btn_frame_back.clicked.connect(lambda: self._step_frame(-1))
@@ -1710,7 +1748,7 @@ class SubtitleEditorDialog(QDialog):
         preview_row = QHBoxLayout()
         preview_row.setSpacing(6)
         preview_caption = QLabel(tr("画面字幕预览", "On-video preview"))
-        preview_caption.setObjectName("editorHint")
+        preview_caption.setObjectName("editorGroupLabel")
         preview_row.addWidget(preview_caption)
         self.preview_style_combo = QComboBox()
         self.preview_style_combo.setObjectName("exportCombo")
@@ -1726,12 +1764,12 @@ class SubtitleEditorDialog(QDialog):
         self.preview_safe_area_check.setToolTip(tr("显示标题安全区参考线", "Show title-safe guide lines"))
         preview_row.addWidget(self.preview_safe_area_check)
         preview_row.addStretch(1)
-        lay.addLayout(preview_row)
-
-        hint = QLabel("点击字幕跳转预览 · 下方全宽时间轴显示音频波形，可拖动字幕边界 · Ctrl+Space 播放/暂停")
-        hint.setObjectName("editorHint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        controls_layout.addLayout(preview_row)
+        lay.addWidget(controls_frame)
+        self.video_frame.setToolTip(tr(
+            "点击字幕跳转预览 · 可拖动时间轴字幕边界 · Ctrl+Space 播放或暂停",
+            "Click a subtitle to seek · Drag timeline cue boundaries · Ctrl+Space play or pause",
+        ))
 
         self._preview_overlay = SubtitlePreviewOverlay(self.video_frame, style_id=self._preview_style_id)
         self._preview_overlay.set_cues(self.cues)
@@ -1766,9 +1804,10 @@ class SubtitleEditorDialog(QDialog):
             self.media_hint.setText(tr("媒体预览不可用：{error}", "Media preview unavailable: {error}", error=redact_text(exc, limit=120)))
 
     def _build_edit_panel(self) -> QWidget:
-        panel = QWidget()
+        panel = QFrame()
+        panel.setObjectName("editorEditPanel")
         lay = QVBoxLayout(panel)
-        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setContentsMargins(10, 9, 10, 10)
         lay.setSpacing(7)
 
         self.list_label = QLabel("字幕列表")
@@ -1794,8 +1833,9 @@ class SubtitleEditorDialog(QDialog):
         self.filter_combo.setToolTip("按实时质量检查结果筛选字幕")
         filter_row.addWidget(self.filter_combo)
         self.filter_count_label = QLabel()
-        self.filter_count_label.setObjectName("editorHint")
+        self.filter_count_label.setObjectName("editorCountPill")
         self.filter_count_label.setMinimumWidth(68)
+        self.filter_count_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         filter_row.addWidget(self.filter_count_label)
         lay.addLayout(filter_row)
         self._table_model = SubtitleTableModel(self, self)
@@ -1810,6 +1850,10 @@ class SubtitleEditorDialog(QDialog):
         )
         self.table.setAlternatingRowColors(True)
         self.table.setShowGrid(False)
+        self.table.setToolTip(tr(
+            "双击“开始 / 结束”可直接修改时间码；按住 Ctrl 或 Shift 可多选字幕；拖动时间轴手柄可微调边界。",
+            "Double-click Start / End to edit timecodes directly; hold Ctrl or Shift to multi-select; drag timeline handles to fine-tune boundaries.",
+        ))
         self.table.verticalHeader().setVisible(False)
         self.table.verticalHeader().setDefaultSectionSize(34)
         header = self.table.horizontalHeader()
@@ -1826,23 +1870,30 @@ class SubtitleEditorDialog(QDialog):
         self.table.clicked.connect(
             lambda index: self._on_table_cell_clicked(index.row(), index.column())
         )
-        lay.addWidget(self.table, 1)
         self.search_edit.textChanged.connect(self._on_search_changed)
         self.case_sensitive_check.toggled.connect(self._on_case_sensitive_changed)
         self.filter_combo.currentIndexChanged.connect(self._on_quality_filter_changed)
 
-        self.text_label = QLabel("选中字幕文本（Enter 在光标处拆分，Shift+Enter 换行）")
-        self.text_label.setObjectName("editorHint")
-        lay.addWidget(self.text_label)
+        detail_card = QFrame()
+        detail_card.setObjectName("editorDetailCard")
+        detail_lay = QVBoxLayout(detail_card)
+        detail_lay.setContentsMargins(10, 8, 10, 8)
+        detail_lay.setSpacing(6)
+        self.text_label = QLabel(tr("字幕文本", "Subtitle text"))
+        self.text_label.setObjectName("editorGroupLabel")
+        detail_lay.addWidget(self.text_label)
         self.text_edit = CueTextEdit()
         self.text_edit.setObjectName("cueTextEdit")
         self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
-        self.text_edit.setMinimumHeight(104)
-        self.text_edit.setMaximumHeight(170)
+        self.text_edit.setMinimumHeight(82)
         self.text_edit.setUndoRedoEnabled(False)
+        self.text_edit.setToolTip(tr(
+            "Enter 在光标处拆分字幕，Shift+Enter 换行；编辑会自动同步到列表、质量检查和画面预览。",
+            "Enter splits the subtitle at the cursor; Shift+Enter inserts a line break. Edits sync to the list, quality check and preview.",
+        ))
         self.text_edit.textChanged.connect(self._on_text_changed)
         self.text_edit.splitRequested.connect(self._split_current_cue_at_cursor)
-        lay.addWidget(self.text_edit)
+        detail_lay.addWidget(self.text_edit, 1)
         self.quality_label = QLabel()
         self.quality_label.setObjectName("editorQualityLabel")
         quality_row = QHBoxLayout()
@@ -1861,15 +1912,22 @@ class SubtitleEditorDialog(QDialog):
             quality_row.addWidget(btn)
         self.btn_prev_issue.clicked.connect(lambda: self._go_to_adjacent_issue(-1))
         self.btn_next_issue.clicked.connect(lambda: self._go_to_adjacent_issue(1))
-        lay.addLayout(quality_row)
+        detail_lay.addLayout(quality_row)
         self.issue_label = QLabel()
         self.issue_label.setObjectName("editorIssueLabel")
         self.issue_label.setWordWrap(True)
-        lay.addWidget(self.issue_label)
-        hint = QLabel("提示：双击“开始 / 结束”修改时间码；Ctrl / Shift 可多选；拖动时间轴手柄微调边界。")
-        hint.setObjectName("editorHint")
-        hint.setWordWrap(True)
-        lay.addWidget(hint)
+        self.issue_label.setVisible(False)
+        detail_lay.addWidget(self.issue_label)
+
+        detail_splitter = QSplitter(Qt.Orientation.Vertical)
+        detail_splitter.setObjectName("editorDetailSplitter")
+        detail_splitter.setChildrenCollapsible(False)
+        detail_splitter.addWidget(self.table)
+        detail_splitter.addWidget(detail_card)
+        detail_splitter.setStretchFactor(0, 3)
+        detail_splitter.setStretchFactor(1, 2)
+        detail_splitter.setSizes([285, 205])
+        lay.addWidget(detail_splitter, 1)
         return panel
 
     def _install_shortcuts(self) -> None:
@@ -2033,12 +2091,15 @@ class SubtitleEditorDialog(QDialog):
         issue_total = sum(1 for group in getattr(self, "_quality_issues", []) if group)
         self.btn_prev_issue.setEnabled(issue_total > 0)
         self.btn_next_issue.setEnabled(issue_total > 0)
+        if hasattr(self, "batch_bar"):
+            self.batch_bar.setVisible(len(rows) > 1 and not busy)
+            self.batch_count_label.setText(tr("已选 {count} 条", "{count} selected", count=len(rows)))
         selected_text = tr(" · 已选 {count} 条", " · {count} selected", count=len(rows)) if len(rows) > 1 else ""
         self.count_label.setText(tr("{count} 条字幕{selected}", "{count} subtitles{selected}", count=len(self.cues), selected=selected_text))
         self.list_label.setText(tr("字幕列表 · {count} 条{selected}", "Subtitle list · {count} cues{selected}", count=len(self.cues), selected=selected_text))
         if hasattr(self, "filter_count_label"):
             self.filter_count_label.setText(tr(
-                "显示 {visible} / {total}", "Showing {visible} / {total}",
+                "显示 {visible} / {total}", "{visible}/{total}",
                 visible=self._table_model.rowCount(), total=len(self.cues),
             ))
 
@@ -2099,7 +2160,7 @@ class SubtitleEditorDialog(QDialog):
         visible_count = self._table_model.rowCount()
         if hasattr(self, "filter_count_label"):
             self.filter_count_label.setText(tr(
-                "显示 {visible} / {total}", "Showing {visible} / {total}",
+                "显示 {visible} / {total}", "{visible}/{total}",
                 visible=visible_count, total=len(self.cues),
             ))
         if preserve_selection:
@@ -2193,6 +2254,7 @@ class SubtitleEditorDialog(QDialog):
             ]
             self.issue_label.setText("\n".join(lines))
             self.issue_label.setProperty("tone", "danger" if any(i.severity == "error" for i in issues) else "warn")
+        self.issue_label.setVisible(bool(self.issue_label.text().strip()))
         style = self.issue_label.style()
         if style is not None:
             style.unpolish(self.issue_label)
