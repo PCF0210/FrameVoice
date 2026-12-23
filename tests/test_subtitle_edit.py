@@ -197,17 +197,20 @@ def test_quality_cache_recomputes_only_changed_and_neighbor_rows():
     cache = SubtitleQualityCache()
     first = cache.update(cues)
     assert len(first) == 200 and cache.last_recomputed == 200
+    assert cache.error_count == 0 and cache.warning_count == 0
     # 只修改第 50 条文本 -> 只重算该条
     changed = list(cues)
-    changed[50] = Cue(changed[50].start_ms, changed[50].end_ms, "快" * 80)
+    changed[50] = Cue(changed[50].start_ms, changed[50].end_ms, "快" * 20)
     second = cache.update(changed)
     assert cache.last_recomputed == 1
     assert second[50] != first[50] and second[49] == first[49]
+    assert cache.warning_count == 2 and cache.error_count == 0
     # 修改结束时间影响本条与下一条的重叠判断 -> 只重算两条
     timing = list(changed)
     timing[10] = Cue(timing[10].start_ms, timing[10].end_ms + 500, timing[10].text)
     cache.update(timing)
     assert cache.last_recomputed == 2
+    assert cache.error_count == 1
 
 
 def test_batch_shift_and_resize_respect_boundaries_and_neighbors():

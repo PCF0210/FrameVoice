@@ -12,6 +12,7 @@ from framevoice.core.subtitle_edit import draft_file_path, parse_srt, save_srt_f
 from framevoice.core.media import EnergyEnvelope
 from framevoice.core.subtitles import Cue
 from framevoice.ui.subtitle_editor import ExportDialog, SubtitleEditorDialog
+from framevoice.ui.video_clip_dialog import VideoClipDialog
 from framevoice.ui.theme import apply_application_theme
 
 
@@ -682,9 +683,51 @@ def test_editor_uses_virtualized_table_model_for_thousands_of_cues(work_tmp, edi
         assert dialog.table.model().data(dialog.table.model().index(2499, 3)) == "字幕 2500"
         # 模型按需提供单元格数据，不为每行每列创建 QTableWidgetItem
         assert dialog.table.item(2499, 1).text() == "00:04:59,880"
+        # 时间轴放大到 256× 后，通过二分裁剪只绘制可见的少量字幕块
+        target = cues[1000].start_ms + 50
+        dialog.timeline.zoom_by(256.0, anchor_ms=target)
+        assert dialog.timeline._cue_at(target) == 1000
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._painted_cues < 20
     finally:
         dialog._saved_cues = tuple(dialog.cues)
         dialog._dirty = False
         dialog.close()
         dialog.deleteLater()
         QTest.qWait(20)
+
+
+def test_video_clip_dialog_collects_cut_options(work_tmp, editor_qapp):
+    source = work_tmp / "movie.mp4"
+    source.write_bytes(b"placeholder")
+    srt = work_tmp / "movie.srt"
+    dialog = VideoClipDialog(
+        None, source_path=source, duration_ms=10_000, position_ms=2500, srt_path=srt,
+    )
+    try:
+        assert dialog.in_edit.text() == "00:00:02,500"
+        dialog.in_edit.setText("00:00:01,000")
+        dialog.out_edit.setText("00:00:04,000")
+        assert dialog.save_subs_check.isChecked()
+        delete_index = dialog.action_combo.findData(True)
+        dialog.action_combo.setCurrentIndex(delete_index)
+        assert not dialog.mode_combo.isEnabled()
+        assert dialog.mode_combo.currentData() == "precise"
+        assert dialog.output_edit.text().endswith("movie_edited.mp4")
+        dialog._confirm()
+        opts = dialog.options()
+        assert opts is not None
+        assert (opts.start_ms, opts.end_ms, opts.delete, opts.mode) == (1000, 4000, True, "precise")
+        assert opts.output_path.name == "movie_edited.mp4" and opts.save_subtitles is True
+    finally:
+        dialog.deleteLater()
+    # 非法入出点不会确认
+    bad = VideoClipDialog(None, source_path=source, duration_ms=10_000, position_ms=0, srt_path=srt)
+    try:
+        bad.in_edit.setText("00:00:05,000")
+        bad.out_edit.setText("00:00:02,000")
+        bad._confirm()
+        assert bad.options() is None
+        assert "出点必须晚于入点" in bad.windowTitle()
+    finally:
+        bad.deleteLater()

@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import array
 import math
+import os
 import random
 import subprocess
+import time
 import wave
 
 import pytest
@@ -11,12 +13,14 @@ import pytest
 from framevoice.core.media import (
     Chunk,
     EnergyEnvelope,
+    EnergyEnvelopeBuilder,
     MediaError,
     Pause,
     analyze_energy_envelope,
     detect_silences,
     energy_valleys,
     energy_envelope_from_pcm,
+    cleanup_waveform_cache,
     load_waveform_cache,
     save_waveform_cache,
     extract_chunk_wav,
@@ -232,6 +236,45 @@ def test_native_numpy_and_python_waveform_implementations_agree(monkeypatch):
     for a, b, c in zip(native.peak, numpy_env.peak, python_env.peak):
         assert abs(a - b) < 1e-5 and abs(a - c) < 1e-5
     assert native.active == python_env.active == numpy_env.active
+
+
+def test_streaming_energy_builder_matches_whole_buffer_across_chunks():
+    rate = 8000
+    samples = array.array("h")
+    for i in range(rate * 2):
+        amp = 18000 if (i // 1600) % 2 == 0 else 3000
+        samples.append(int(amp * math.sin(2 * math.pi * 220 * i / rate)))
+    pcm = samples.tobytes()
+    whole = energy_envelope_from_pcm(pcm, sample_rate=rate, frame_ms=20)
+    builder = EnergyEnvelopeBuilder(sample_rate=rate, frame_ms=20)
+    pos = 0
+    sizes = [1, 17, 319, 640, 4095, 8192, 333, 20000]
+    turn = 0
+    while pos < len(pcm):
+        size = sizes[turn % len(sizes)]
+        builder.feed(pcm[pos : pos + size])
+        pos += size
+        turn += 1
+    # 尾部追加不足一帧的字节，应被安全忽略
+    builder.feed(b"\x00")
+    streamed = builder.finish()
+    assert streamed is not None and builder.frame_count == len(whole.db)
+    assert streamed.db == whole.db and streamed.peak == whole.peak
+    assert streamed.active == whole.active
+
+
+def test_waveform_cache_cleanup_limits_files_by_lru(work_tmp):
+    cache = work_tmp / "lru_cache"
+    cache.mkdir()
+    now = time.time()
+    for i in range(12):
+        path = cache / f"waveform-test{i}.json"
+        path.write_text("{}", encoding="utf-8")
+        os.utime(path, (now + i, now + i))
+    removed = cleanup_waveform_cache(cache, max_files=5, max_age_days=0)
+    remaining = {p.name for p in cache.glob("waveform-*.json")}
+    assert removed == 7 and len(remaining) == 5
+    assert remaining == {f"waveform-test{i}.json" for i in range(7, 12)}
 
 
 def test_probe_reports_audio_video_mismatch_and_no_audio(work_tmp):

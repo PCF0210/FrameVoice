@@ -508,6 +508,53 @@ def energy_envelope_from_pcm(
     )
 
 
+class EnergyEnvelopeBuilder:
+    """流式 PCM 能量累计器：按任意字节块喂入，不在内存中保存完整 PCM。"""
+
+    def __init__(self, *, sample_rate: int = 8000, frame_ms: int = 20):
+        if sample_rate <= 0 or frame_ms <= 0:
+            raise ValueError("sample_rate / frame_ms 必须为正数")
+        self.sample_rate = int(sample_rate)
+        self.frame_ms = int(frame_ms)
+        self.frame_samples = max(1, int(self.sample_rate * self.frame_ms / 1000))
+        self._frame_bytes = self.frame_samples * 2
+        self._pending = bytearray()
+        self._db: list[float] = []
+        self._peak: list[float] = []
+        self._peak_db = -120.0
+
+    def feed(self, data: bytes | bytearray | memoryview) -> int:
+        """喂入 little-endian int16 PCM 块，返回本次新完成的帧数。"""
+        if not data:
+            return 0
+        self._pending.extend(data)
+        count = len(self._pending) // self._frame_bytes
+        if count <= 0:
+            return 0
+        take = count * self._frame_bytes
+        raw = bytes(self._pending[:take])
+        del self._pending[:take]
+        chunk = energy_envelope_from_pcm(raw, sample_rate=self.sample_rate, frame_ms=self.frame_ms)
+        self._peak_db = max(self._peak_db, max(chunk.db, default=-120.0))
+        self._db.extend(chunk.db)
+        self._peak.extend(chunk.peak)
+        return len(chunk.db)
+
+    @property
+    def frame_count(self) -> int:
+        return len(self._db)
+
+    def finish(self) -> EnergyEnvelope | None:
+        if not self._db:
+            return None
+        # 尾部不足一帧的字节忽略（小于 20 ms）
+        threshold = max(-60.0, max(self._db) - 38.0)
+        return EnergyEnvelope(
+            frame_ms=self.frame_ms, db=tuple(self._db), peak=tuple(self._peak),
+            active=tuple(level >= threshold for level in self._db),
+        )
+
+
 def waveform_cache_file(
     cache_dir: str | os.PathLike, media_path: str | os.PathLike, *, size: int, mtime_ns: int
 ) -> Path:
@@ -556,7 +603,46 @@ def save_waveform_cache(
     tmp = path.with_suffix(".tmp")
     tmp.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     os.replace(tmp, path)
+    cleanup_waveform_cache(cache_dir)
     return path
+
+
+def cleanup_waveform_cache(
+    cache_dir: str | os.PathLike, *, max_files: int = 128, max_age_days: float = 30.0
+) -> int:
+    """按最近修改时间清理过期 / 超量的波形缓存，返回删除数量。"""
+    directory = Path(cache_dir)
+    if not directory.is_dir():
+        return 0
+    now = time.time()
+    max_age = max(0.0, float(max_age_days)) * 86400.0
+    entries: list[tuple[float, Path]] = []
+    removed = 0
+    try:
+        candidates = list(directory.glob("waveform-*.json"))
+    except OSError:
+        return 0
+    for path in candidates:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if max_age > 0 and now - mtime > max_age:
+            try:
+                path.unlink()
+                removed += 1
+                continue
+            except OSError:
+                pass
+        entries.append((mtime, path))
+    entries.sort(key=lambda item: item[0], reverse=True)
+    for _mtime, path in entries[max(1, int(max_files)):]:
+        try:
+            path.unlink()
+            removed += 1
+        except OSError:
+            pass
+    return removed
 
 
 def energy_valleys(

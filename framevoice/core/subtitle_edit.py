@@ -368,19 +368,31 @@ class SubtitleQualityCache:
         self.max_reading_speed = max_reading_speed
         self._signatures: list[tuple[int, int, str, int]] = []
         self._results: list[tuple[SubtitleIssue, ...]] = []
+        self._error_counts: list[int] = []
+        self._warning_counts: list[int] = []
         self.last_recomputed = 0
+        self.error_count = 0
+        self.warning_count = 0
 
     def update(self, cues: list[Cue], *, force: bool = False) -> list[tuple[SubtitleIssue, ...]]:
         signatures: list[tuple[int, int, str, int]] = []
         results: list[tuple[SubtitleIssue, ...]] = []
+        error_counts: list[int] = []
+        warning_counts: list[int] = []
+        errors_total = 0
+        warnings_total = 0
         prev_end = -1
         recomputed = 0
         old_sigs = self._signatures
         old_results = self._results
+        old_errors = self._error_counts
+        old_warnings = self._warning_counts
         for i, cue in enumerate(cues):
             signature = (cue.start_ms, cue.end_ms, cue.text, prev_end)
             if not force and i < len(old_sigs) and old_sigs[i] == signature:
                 issues = old_results[i]
+                error_count = old_errors[i]
+                warning_count = old_warnings[i]
             else:
                 issues = _evaluate_cue_quality(
                     cue, prev_end,
@@ -391,13 +403,23 @@ class SubtitleQualityCache:
                     max_reading_speed=self.max_reading_speed,
                 )
                 recomputed += 1
+                error_count = sum(1 for issue in issues if issue.severity == "error")
+                warning_count = len(issues) - error_count
             signatures.append(signature)
             results.append(issues)
+            error_counts.append(error_count)
+            warning_counts.append(warning_count)
+            errors_total += error_count
+            warnings_total += warning_count
             if cue.end_ms - cue.start_ms > 0:
                 prev_end = cue.end_ms
         self._signatures = signatures
         self._results = results
+        self._error_counts = error_counts
+        self._warning_counts = warning_counts
         self.last_recomputed = recomputed
+        self.error_count = errors_total
+        self.warning_count = warnings_total
         return list(results)
 
 

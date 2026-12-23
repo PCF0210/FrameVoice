@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import math
+import bisect
 import time
 from pathlib import Path
 
@@ -11,6 +12,7 @@ from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QRectF, Qt, Q
 from PySide6.QtGui import QBrush, QColor, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -73,13 +75,17 @@ from ..core.subtitle_formats import (
 from ..core.subtitles import Cue, format_srt_time
 from ..core.media import (
     EnergyEnvelope,
+    EnergyEnvelopeBuilder,
+    MediaError,
     analyze_energy_envelope,
     energy_envelope_from_pcm,
     load_waveform_cache,
     save_waveform_cache,
 )
+from ..core.video_edit import edit_video
 from .dialogs import ask_confirm, show_warning
 from .subtitle_table import SubtitleTableModel, SubtitleTableView
+from .video_clip_dialog import VideoClipDialog
 
 
 def _short_text(text: str, limit: int = 60) -> str:
@@ -113,9 +119,11 @@ class WaveformWorker(QObject):
         self.media_path = media_path
         self.tools = tools
         self._done = False
+        self._builder = EnergyEnvelopeBuilder(sample_rate=8000, frame_ms=20)
         self.process = QProcess(self)
         self.process.finished.connect(self._on_finished)
         self.process.errorOccurred.connect(self._on_error)
+        self.process.readyReadStandardOutput.connect(self._consume_output)
 
     def start(self) -> None:
         try:
@@ -137,13 +145,21 @@ class WaveformWorker(QObject):
         self._done = True
         self.loaded.emit(envelope)
 
+    def _consume_output(self) -> None:
+        try:
+            data = bytes(self.process.readAllStandardOutput())
+            if data:
+                self._builder.feed(data)
+        except Exception:
+            pass
+
     def _on_finished(self, exit_code: int, _status) -> None:
+        self._consume_output()
         if exit_code != 0:
             self._emit(None)
             return
         try:
-            raw = bytes(self.process.readAllStandardOutput())
-            envelope = energy_envelope_from_pcm(raw, sample_rate=8000, frame_ms=20)
+            envelope = self._builder.finish()
         except Exception:
             envelope = None
         self._emit(envelope)
@@ -179,6 +195,9 @@ class SubtitleTimelineWidget(QWidget):
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self.setMouseTracking(True)
         self._cues: list[Cue] = []
+        self._starts: list[int] = []
+        self._ends: list[int] = []
+        self._painted_cues = 0
         self._duration_ms = 0
         self._position_ms = 0
         self._selected_index = -1
@@ -202,6 +221,8 @@ class SubtitleTimelineWidget(QWidget):
 
     def set_cues(self, cues: list[Cue], duration_ms: int) -> None:
         self._cues = list(cues)
+        self._starts = [c.start_ms for c in cues]
+        self._ends = [c.end_ms for c in cues]
         self._duration_ms = max(int(duration_ms), max((c.end_ms for c in cues), default=0))
         self._position_ms = min(max(0, self._position_ms), self._duration_ms or 0)
         self._selected_set = {i for i in self._selected_set if i < len(cues)}
@@ -330,10 +351,18 @@ class SubtitleTimelineWidget(QWidget):
         return int(round(self._view_start_ms + ratio * span))
 
     def _cue_at(self, ms: int) -> int:
-        for idx, cue in enumerate(self._cues):
-            if cue.start_ms <= ms < cue.end_ms:
-                return idx
+        idx = bisect.bisect_right(self._starts, ms) - 1
+        if 0 <= idx < len(self._cues) and self._cues[idx].start_ms <= ms < self._cues[idx].end_ms:
+            return idx
         return -1
+
+    def _visible_indices(self, start_ms: int, end_ms: int) -> range:
+        """用二分查找只返回与当前缩放视窗相交的字幕下标，避免遍历全部条目。"""
+        if not self._cues or not self._ends:
+            return range(0, 0)
+        first = bisect.bisect_right(self._ends, start_ms)
+        last = bisect.bisect_left(self._starts, end_ms)
+        return range(first, max(first, last))
 
     def _display_range(self, idx: int) -> tuple[int, int]:
         cue = self._cues[idx]
@@ -350,11 +379,10 @@ class SubtitleTimelineWidget(QWidget):
             return -1, ""
         best: tuple[float, int, str] | None = None
         # 已选中的字幕手柄优先，其次才允许直接抓取其他字幕块的边缘
-        ordered = sorted(range(len(self._cues)), key=lambda i: (i not in self._selected_set, i))
+        visible = list(self._visible_indices(self._view_start_ms, self._view_end_ms))
+        ordered = sorted(visible, key=lambda i: (i not in self._selected_set, i))
         for idx in ordered:
             start, end = self._display_range(idx)
-            if end < self._view_start_ms or start > self._view_end_ms:
-                continue
             for edge, ms in (("start", start), ("end", end)):
                 dist = abs(self._x_for_ms(ms) - x)
                 if dist <= 7.5 and (best is None or dist < best[0]):
@@ -439,10 +467,10 @@ class SubtitleTimelineWidget(QWidget):
         # 波形静态层来自 QPixmap 缓存，播放时只重画笔头与字幕块
         p.drawPixmap(0, 0, self._ensure_wave_layer())
         # 字幕块与拖动手柄
-        for idx, _cue in enumerate(self._cues):
+        visible_indices = self._visible_indices(view_start, self._view_end_ms)
+        self._painted_cues = len(visible_indices)
+        for idx in visible_indices:
             start, end = self._display_range(idx)
-            if end <= view_start or start >= self._view_end_ms:
-                continue
             x1 = self._x_for_ms(max(start, view_start))
             x2 = self._x_for_ms(min(end, self._view_end_ms))
             rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
@@ -992,6 +1020,12 @@ class SubtitleEditorDialog(QDialog):
         self.status_label.setObjectName("editorStatus")
         self.status_label.setWordWrap(True)
         footer.addWidget(self.status_label, 1)
+        self.btn_video_edit = QPushButton("视频剪辑…")
+        self.btn_video_edit.setProperty("class", "editorTool")
+        self.btn_video_edit.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_video_edit.setToolTip("按入点/出点导出视频片段，或删除中间区间并拼接，可同步裁切字幕")
+        self.btn_video_edit.clicked.connect(self._open_video_clip_dialog)
+        footer.addWidget(self.btn_video_edit)
         self.btn_export = QPushButton("导出为…")
         self.btn_export.setProperty("class", "editorTool")
         self.btn_export.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -1411,13 +1445,8 @@ class SubtitleEditorDialog(QDialog):
 
     def _refresh_quality(self) -> None:
         self._quality_issues = self._quality_cache.update(self.cues)
-        errors = 0
-        warnings = 0
-        for issues in self._quality_issues:
-            error_count = sum(1 for i in issues if i.severity == "error")
-            warning_count = len(issues) - error_count
-            errors += error_count
-            warnings += warning_count
+        errors = self._quality_cache.error_count
+        warnings = self._quality_cache.warning_count
         self._table_model.refresh_quality()
         if errors:
             self.quality_label.setText(f"质量检查：{errors} 个错误 · {warnings} 个警告")
@@ -1532,11 +1561,7 @@ class SubtitleEditorDialog(QDialog):
         self._sync_actions()
 
     def _update_active_index(self, *, scroll: bool) -> None:
-        idx = -1
-        for i, cue in enumerate(self.cues):
-            if cue.start_ms <= self._position_ms < cue.end_ms:
-                idx = i
-                break
+        idx = self.timeline._cue_at(self._position_ms)
         old = self._active_index
         self._active_index = idx
         self._table_model.refresh_background(old, idx)
@@ -2118,6 +2143,60 @@ class SubtitleEditorDialog(QDialog):
         return total
 
     # ---------------------------------------------------------- save / close
+    def _open_video_clip_dialog(self) -> None:
+        if self.media_path is None or not self.media_path.is_file():
+            self._set_status("找不到源视频，无法剪辑", tone="danger")
+            return
+        duration = self._timeline_duration()
+        if duration <= 0:
+            self._set_status("无法确定视频时长，不能剪辑", tone="danger")
+            return
+        dialog = VideoClipDialog(
+            self, source_path=self.media_path, duration_ms=duration,
+            position_ms=self._position_ms, srt_path=self.srt_path,
+        )
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            return
+        options = dialog.options()
+        dialog.deleteLater()
+        if options is None:
+            return
+        if options.output_path.exists():
+            if not ask_confirm(
+                self, "覆盖已有文件", f"输出文件已存在：\n{options.output_path}\n\n是否覆盖？",
+                confirm_text="覆盖导出", cancel_text="取消",
+            ):
+                return
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self._set_status("正在剪辑视频，请稍候…", tone="warn")
+        QApplication.processEvents()
+        try:
+            result = edit_video(
+                self.media_path, options.output_path,
+                options.start_ms, options.end_ms,
+                delete=options.delete, mode=options.mode,
+                cues=self.cues, tools=self._media_tools,
+            )
+        except Exception as exc:
+            self._set_status(f"视频剪辑失败：{exc}", tone="danger")
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        srt_note = ""
+        if options.save_subtitles:
+            srt_out = options.output_path.with_suffix(".srt")
+            try:
+                save_srt_file(srt_out, result.cues)
+                srt_note = f"，字幕 {len(result.cues)} 条已同步"
+            except Exception as exc:
+                self._set_status(f"视频已导出，但字幕保存失败：{exc}", tone="danger")
+                return
+        action = "删除区间并拼接" if options.delete else "片段导出"
+        self._set_status(
+            f"视频剪辑完成（{action}）：{result.output_path}{srt_note}", tone="success"
+        )
+
     def _open_export_dialog(self) -> None:
         if not self.cues:
             self._set_status("还没有字幕可导出", tone="danger")
