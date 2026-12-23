@@ -64,6 +64,7 @@
 - Windows 10 / 11 x64；开发环境为 Python 3.12，项目要求 Python 3.10+。
 - `FFmpeg` 与 `FFprobe` 位于 `PATH`，或通过 `FRAMEVOICE_FFMPEG` / `FRAMEVOICE_FFPROBE` 指定。
 - 硬字幕烧录需要 FFmpeg 包含 `ass`（libass）滤镜和 `libx264` 编码器。
+- C++ 原生加速（可选，推荐）：需要 Visual Studio Build Tools 的 MSVC x64 C++ 工具链（含 `vcvars64.bat`），再用 `python tools/build_native.py` 编译；未安装或未编译时会自动回退到 NumPy / 纯 Python，不影响程序运行。
 
 ### 安装与启动
 
