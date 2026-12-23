@@ -44,11 +44,19 @@ except Exception:  # pragma: no cover - 缺少 QtMultimedia 时仍可编辑字�
     QAudioOutput = QMediaPlayer = QVideoWidget = None  # type: ignore[assignment]
     _MEDIA_AVAILABLE = False
 
-from .. import APP_NAME
-from ..common.config import get_data_dir
+from ..common.config import SettingsStore, get_data_dir
+from ..common.i18n import (
+    localize_autofix_action,
+    localize_core_error,
+    localize_issue_message,
+    register_translation,
+    retranslate_widget_tree,
+    tr,
+)
 from ..common.security import redact_text
 from ..core.subtitle_edit import (
     SubtitleEditError,
+    SubtitleHistory,
     SubtitleQualityCache,
     auto_fix_subtitles,
     check_subtitle_quality,
@@ -67,12 +75,16 @@ from ..core.subtitle_edit import (
     split_cue,
     split_cue_at_text,
 )
+from ..core.subtitle_search import SubtitleSearchIndex
+from ..core.subtitle_burn import burn_subtitles
 from ..core.subtitle_formats import (
     EXPORT_FORMATS,
     STYLE_BY_ID,
     STYLE_TEMPLATES,
     export_subtitle_file,
 )
+from ..core.translation import TranslationError, translate_cues
+from ..core.word_align import align_cues_words, save_word_alignment
 from ..core.subtitles import Cue, format_srt_time
 from ..core.media import (
     EnergyEnvelope,
@@ -87,7 +99,138 @@ from ..core import media as media_core
 from ..core.video_edit import edit_video
 from .dialogs import ask_confirm, show_warning
 from .subtitle_table import SubtitleTableModel, SubtitleTableView
+from .subtitle_tools_dialog import BurnSubtitleDialog, TranslateDialog
 from .video_clip_dialog import VideoClipDialog
+
+
+_EDITOR_STATIC_EN = {
+    "正在分析音频波形…": "Analyzing audio waveform…",
+    "暂无字幕 · 点击上方“新字幕”添加": "No subtitles yet · Click “New subtitle” above to add one",
+    "查找与替换": "Find and replace",
+    "查找与替换字幕文本": "Find and replace subtitle text",
+    "要查找的文字（区分大小写）": "Text to find (case-sensitive)",
+    "替换为……留空表示删除": "Replace with… leave blank to delete",
+    "查找": "Find",
+    "替换": "Replace",
+    "支持跨多条字幕“全部替换”；可用撤销（Ctrl+Z）恢复。": "Replace All works across multiple subtitles; use Undo (Ctrl+Z) to restore.",
+    "查找下一个": "Find next",
+    "替换当前": "Replace current",
+    "全部替换": "Replace all",
+    "关闭": "Close",
+    "导出字幕": "Export subtitles",
+    "导出字幕为其他格式": "Export subtitles in another format",
+    "字幕格式": "Subtitle format",
+    "ASS / SSA 样式": "ASS / SSA style",
+    "浏览…": "Browse…",
+    "导出到": "Export to",
+    "VTT 适用于网页与播放器；ASS/SSA 支持字体、颜色、描边和位置模板；LRC 可用于歌词或时间标签。": "VTT is suited to the web and players; ASS/SSA supports fonts, colours, outlines and placement templates; LRC is useful for lyrics or time tags.",
+    "取消": "Cancel",
+    "导出": "Export",
+    "SRT / VTT / LRC / JSON 不使用 ASS 样式模板。": "SRT / VTT / LRC / JSON do not use ASS style templates.",
+    "字幕文件": "Subtitle file",
+    "导出字幕到": "Export subtitles to",
+    "字幕编辑器": "Subtitle editor",
+    "未知": "Unknown",
+    "无法读取字幕文件：": "Could not read subtitle file: ",
+    "发现未保存的字幕草稿": "Unsaved subtitle draft found",
+    "丢弃草稿": "Discard draft",
+    "恢复草稿": "Restore draft",
+    "已恢复上次未保存的草稿，请检查后按 Ctrl+S 保存": "Recovered the last unsaved draft; review it and press Ctrl+S to save",
+    "还没有字幕，点击“新字幕”开始编辑": "No subtitles yet; click “New subtitle” to start editing",
+    "＋ 新字幕": "+ New subtitle",
+    "在当前播放位置附近的空隙插入一条字幕": "Insert a subtitle in a gap near the current playback position",
+    "删除": "Delete",
+    "在播放处拆分": "Split at playhead",
+    "与下一条合并": "Merge with next",
+    "撤销": "Undo",
+    "重做": "Redo",
+    "查找替换": "Find & replace",
+    "导入字幕…": "Import subtitles…",
+    "导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销": "Import an existing SRT into this editor for review; undo with Ctrl+Z",
+    "一键修复": "Auto-fix",
+    "自动修复空字幕、行首标点、超宽换行、时间重叠、过短/过长与阅读速度问题（可撤销）": "Automatically fix empty cues, leading punctuation, overwide lines, overlaps, durations and reading speed (undoable)",
+    "同步更新 TXT 稿（如存在）": "Also update TXT transcript (if present)",
+    "勾选后，保存字幕时同步导出或更新同名 TXT 文稿。": "When checked, saving subtitles also exports or updates the matching TXT transcript.",
+    "批量操作": "Bulk actions",
+    "整体前移 50ms": "Shift all -50 ms",
+    "整体后移 50ms": "Shift all +50 ms",
+    "延长 50ms": "Extend +50 ms",
+    "缩短 50ms": "Shorten -50 ms",
+    "删除所选": "Delete selected",
+    "在表格中按住 Ctrl 或 Shift 可多选字幕，再执行批量操作": "Hold Ctrl or Shift in the table to select multiple subtitles, then apply a bulk action",
+    "Ctrl / Shift 多选": "Ctrl / Shift multi-select",
+    "字幕工具": "Subtitle tools",
+    "逐词对齐…": "Word alignment…",
+    "结合音频能量低谷估算每个词 / 汉字的起止时间，并导出逐词 JSON（近似对齐）": "Estimate start/end times for each word or CJK character from audio energy valleys and export word-level JSON (approximate alignment)",
+    "翻译字幕…": "Translate subtitles…",
+    "调用已配置的 API 将字幕翻译为其他语言，可生成双语字幕（可撤销）": "Use the configured API to translate subtitles into another language, optionally producing bilingual subtitles (undoable)",
+    "烧录字幕…": "Burn subtitles…",
+    "把当前字幕与样式永久烧录进视频画面，导出新的 MP4（不修改源视频）": "Permanently render the current subtitles and style into a new MP4 (the source video is not modified)",
+    "逐词对齐为音频启发式估算 · 原文件不会被覆盖": "Word alignment uses audio heuristics · Source files are never overwritten",
+    "字幕时间轴与音频波形（拖动两端手柄微调边界）": "Subtitle timeline and audio waveform (drag either handle to fine-tune boundaries)",
+    "缩放": "Zoom",
+    "拖动拉条放大 / 缩小时间轴，放大后拖动下方滑条平移（也支持 Ctrl+滚轮）": "Drag the slider to zoom the timeline; pan with the bar below when zoomed in (Ctrl+wheel also works)",
+    "缩放 1.0× · 全长": "Zoom 1.0× · Full length",
+    "适应全长": "Fit full length",
+    "恢复显示完整时长": "Show the full duration again",
+    "拖动平移放大后的时间轴范围": "Drag to pan the zoomed timeline",
+    "视频剪辑…": "Trim video…",
+    "按入点/出点导出视频片段，或删除中间区间并拼接，可同步裁切字幕": "Export an in/out clip or delete a middle range and join the remainder, with matching subtitle remapping",
+    "导出为…": "Export as…",
+    "导出为 VTT / ASS / SSA / LRC / JSON / SRT（Ctrl+E）": "Export as VTT / ASS / SSA / LRC / JSON / SRT (Ctrl+E)",
+    "保存字幕": "Save subtitles",
+    "保存修改到原 SRT 文件（Ctrl+S）": "Save changes to the original SRT file (Ctrl+S)",
+    "♪\n音频文件\n播放音频并与字幕时间轴同步": "♪\nAudio file\nPlay audio in sync with the subtitle timeline",
+    "视频预览已暂停\n（测试 / 无媒体模式）": "Video preview paused\n(test / no-media mode)",
+    "当前环境缺少 QtMultimedia\n仍可使用字幕编辑与时间轴": "QtMultimedia is unavailable\nSubtitle editing and the timeline still work",
+    "视频预览": "Video preview",
+    "没有可用的媒体路径，仅编辑字幕": "No media path available; subtitle editing only",
+    "▶ 播放": "▶ Play",
+    "◀ 上一条": "◀ Previous",
+    "下一条 ▶": "Next ▶",
+    "◀ 帧": "◀ Frame",
+    "帧 ▶": "Frame ▶",
+    "跳到上一条字幕开头": "Jump to the start of the previous subtitle",
+    "跳到下一条字幕开头": "Jump to the start of the next subtitle",
+    "后退约 1 帧（33 ms）": "Step back about 1 frame (33 ms)",
+    "前进约 1 帧（33 ms）": "Step forward about 1 frame (33 ms)",
+    "播放速度": "Playback speed",
+    "循环本条": "Loop this cue",
+    "循环播放当前选中的字幕时间段": "Loop the time range of the selected subtitle",
+    "播完本条暂停": "Pause after this cue",
+    "播放到当前选中字幕的结束时间时自动暂停": "Pause automatically at the selected subtitle's end time",
+    "音量": "Volume",
+    "点击字幕跳转预览 · 下方全宽时间轴显示音频波形，可拖动字幕边界 · Ctrl+Space 播放/暂停": "Click a subtitle to seek the preview · The full-width timeline below shows the waveform and draggable cue boundaries · Ctrl+Space play/pause",
+    "字幕列表": "Subtitle list",
+    "搜索字幕文本…": "Search subtitle text…",
+    "实时搜索字幕文本；索引仅在本机内存中，不联网": "Search subtitle text live; the index stays in local memory and never uses the network",
+    "区分大小写": "Match case",
+    "全部字幕": "All subtitles",
+    "有质量问题": "With quality issues",
+    "仅错误": "Errors only",
+    "仅警告": "Warnings only",
+    "按实时质量检查结果筛选字幕": "Filter subtitles by live quality-check results",
+    "选中字幕文本（Enter 在光标处拆分，Shift+Enter 换行）": "Selected subtitle text (Enter splits at cursor; Shift+Enter inserts a line break)",
+    "在上方列表选择一条字幕，然后在这里编辑文本……": "Select a subtitle in the list above, then edit its text here…",
+    "提示：双击“开始 / 结束”修改时间码；Ctrl / Shift 可多选；拖动时间轴手柄微调边界。": "Tip: double-click Start / End to edit timecodes; use Ctrl / Shift to multi-select; drag timeline handles to fine-tune boundaries.",
+    "质量检查：全部通过 ✓": "Quality check: all passed ✓",
+    "当前条：格式正常": "Current cue: format OK",
+    "错误：": "Error: ",
+    "建议：": "Suggestion: ",
+    "SRT 字幕 (*.srt);;所有文件 (*)": "SRT subtitles (*.srt);;All files (*)",
+    "导入已有字幕": "Import existing subtitles",
+    "导入字幕": "Import subtitles",
+    "导入替换": "Import and replace",
+    "导入「": "Importing “",
+    "」将替换当前编辑器中的 ": "” will replace the ",
+    " 条字幕。\n导入后可用 Ctrl+Z 撤销，是否继续？": " subtitles currently in the editor.\nYou can undo with Ctrl+Z after importing. Continue?",
+    "未保存的修改": "Unsaved changes",
+    "字幕有尚未保存的修改，确定放弃并关闭吗？": "Subtitles have unsaved changes. Discard them and close?",
+    "放弃修改": "Discard changes",
+    "继续编辑": "Keep editing",
+}
+for _zh, _en in _EDITOR_STATIC_EN.items():
+    register_translation(_zh, _en)
 
 
 def _short_text(text: str, limit: int = 60) -> str:
@@ -216,6 +359,10 @@ class SubtitleTimelineWidget(QWidget):
         self._wave_layer_cache: QPixmap | None = None
         self._wave_cache_key: tuple | None = None
         self._wave_cache_builds = 0
+        self._cue_layer_cache: QPixmap | None = None
+        self._cue_cache_key: tuple | None = None
+        self._cue_cache_builds = 0
+        self._cues_revision = 0
         self._wave_frame_ms = 20
         self._wave_loading = False
         self._zoom = 1.0
@@ -224,6 +371,7 @@ class SubtitleTimelineWidget(QWidget):
 
     def set_cues(self, cues: list[Cue], duration_ms: int) -> None:
         self._cues = list(cues)
+        self._cues_revision += 1
         self._starts = [c.start_ms for c in cues]
         self._ends = [c.end_ms for c in cues]
         self._duration_ms = max(int(duration_ms), max((c.end_ms for c in cues), default=0))
@@ -507,12 +655,107 @@ class SubtitleTimelineWidget(QWidget):
                         p.drawLine(px, int(round(center - rms_h)), px, int(round(center + rms_h)))
         elif self._wave_loading:
             p.setPen(QColor("#547268"))
-            p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, "正在分析音频波形…")
+            p.drawText(QRectF(left, center - 12, right - left, 24), Qt.AlignmentFlag.AlignCenter, tr("正在分析音频波形…"))
         p.end()
         self._wave_layer_cache = pixmap
         self._wave_cache_key = key
         self._wave_cache_builds += 1
         return pixmap
+
+    def _ensure_cue_layer(self) -> QPixmap:
+        """缓存字幕块、选中手柄与时间标签；播放时只重画动态播放头。"""
+        width, height = max(1, self.width()), max(1, self.height())
+        key = (
+            width,
+            height,
+            self._view_start_ms,
+            self._view_end_ms,
+            self._cues_revision,
+            tuple(sorted(self._selected_set)),
+            self._drag_index,
+            self._drag_edge,
+            self._drag_time if self._drag_index >= 0 else 0,
+        )
+        if self._cue_layer_cache is not None and self._cue_cache_key == key:
+            return self._cue_layer_cache
+
+        pixmap = QPixmap(width, height)
+        pixmap.fill(Qt.GlobalColor.transparent)
+        p = QPainter(pixmap)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        left, right = 10.0, max(11.0, float(width) - 10.0)
+        view_start = self._view_start_ms
+        visible_indices = self._visible_indices(view_start, self._view_end_ms)
+        self._painted_cues = len(visible_indices)
+        for idx in visible_indices:
+            start, end = self._display_range(idx)
+            x1 = self._x_for_ms(max(start, view_start))
+            x2 = self._x_for_ms(min(end, self._view_end_ms))
+            rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
+            selected = idx in self._selected_set
+            # 活动高亮随播放位置变化，作为动态前景叠加；缓存层只保存静态样式。
+            if selected:
+                p.setBrush(QColor("#2E6B58"))
+                p.setPen(QPen(QColor("#8FF0CD"), 1.1))
+            else:
+                p.setBrush(QColor("#213B34"))
+                p.setPen(QPen(QColor("#345A4D"), 1))
+            p.drawRoundedRect(rect, 4, 4)
+            if rect.width() >= 26:
+                p.setPen(QColor("#D4E8DE"))
+                p.drawText(
+                    rect.adjusted(4, 0, -3, 0),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    _short_text(self._cues[idx].text, max(2, int(rect.width() // 9))),
+                )
+            if selected:
+                p.setPen(QPen(QColor("#DFFFC1"), 1.4))
+                p.setBrush(QColor("#DFFFC1"))
+                for edge_ms in (start, end):
+                    if view_start <= edge_ms <= self._view_end_ms:
+                        hx = self._x_for_ms(edge_ms)
+                        p.drawRoundedRect(QRectF(hx - 2.5, 73, 5, 24), 2.5, 2.5)
+        p.setPen(QColor("#81998E"))
+        start_text = format_srt_time(view_start)[:11]
+        end_text = format_srt_time(self._view_end_ms)[:11]
+        p.drawText(QRectF(left, height - 15, 90, 13), Qt.AlignmentFlag.AlignLeft, start_text)
+        p.drawText(QRectF(right - 90, height - 15, 90, 13), Qt.AlignmentFlag.AlignRight, end_text)
+        p.end()
+        self._cue_layer_cache = pixmap
+        self._cue_cache_key = key
+        self._cue_cache_builds += 1
+        return pixmap
+
+    def _paint_active_overlay(self, p: QPainter) -> None:
+        """只绘制当前播放位置命中的字幕块，不触发静态 QPixmap 重建。"""
+        idx = self._cue_at(self._position_ms)
+        if not (0 <= idx < len(self._cues)):
+            return
+        start, end = self._display_range(idx)
+        view_start = self._view_start_ms
+        if end <= view_start or start >= self._view_end_ms:
+            return
+        x1 = self._x_for_ms(max(start, view_start))
+        x2 = self._x_for_ms(min(end, self._view_end_ms))
+        rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
+        p.setBrush(QColor("#BDF475"))
+        p.setPen(QPen(QColor("#E7FFC3"), 1.1))
+        p.drawRoundedRect(rect, 4, 4)
+        if rect.width() >= 26:
+            p.setPen(QColor("#07130F"))
+            p.drawText(
+                rect.adjusted(4, 0, -3, 0),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                _short_text(self._cues[idx].text, max(2, int(rect.width() // 9))),
+            )
+        if idx in self._selected_set:
+            # 缓存层已有手柄；活动高亮覆盖块体后补画一次，保持手柄始终位于最上层。
+            p.setPen(QPen(QColor("#DFFFC1"), 1.4))
+            p.setBrush(QColor("#DFFFC1"))
+            for edge_ms in (start, end):
+                if view_start <= edge_ms <= self._view_end_ms:
+                    hx = self._x_for_ms(edge_ms)
+                    p.drawRoundedRect(QRectF(hx - 2.5, 73, 5, 24), 2.5, 2.5)
 
     def paintEvent(self, event) -> None:  # noqa: N802
         p = QPainter(self)
@@ -523,7 +766,7 @@ class SubtitleTimelineWidget(QWidget):
         p.drawRoundedRect(outer, 10, 10)
         if self._duration_ms <= 0:
             p.setPen(QColor("#789188"))
-            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "暂无字幕 · 点击上方“新字幕”添加")
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, tr("暂无字幕 · 点击上方“新字幕”添加"))
             p.end()
             return
         left, right = 10.0, max(11.0, float(self.width()) - 10.0)
@@ -537,42 +780,10 @@ class SubtitleTimelineWidget(QWidget):
             p.drawLine(int(x), 6, int(x), 100)
         p.setPen(QPen(QColor("#1B3A31"), 1))
         p.drawLine(int(left), int(center), int(right), int(center))
-        # 波形静态层来自 QPixmap 缓存，播放时只重画笔头与字幕块
+        # 波形与字幕装饰分为两个独立静态层；播放时只重画笔头，避免每帧重排文字与块。
         p.drawPixmap(0, 0, self._ensure_wave_layer())
-        # 字幕块与拖动手柄
-        visible_indices = self._visible_indices(view_start, self._view_end_ms)
-        self._painted_cues = len(visible_indices)
-        for idx in visible_indices:
-            start, end = self._display_range(idx)
-            x1 = self._x_for_ms(max(start, view_start))
-            x2 = self._x_for_ms(min(end, self._view_end_ms))
-            rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
-            active = start <= self._position_ms < end
-            selected = idx in self._selected_set
-            if active:
-                p.setBrush(QColor("#BDF475"))
-                p.setPen(QPen(QColor("#E7FFC3"), 1.1))
-            elif selected:
-                p.setBrush(QColor("#2E6B58"))
-                p.setPen(QPen(QColor("#8FF0CD"), 1.1))
-            else:
-                p.setBrush(QColor("#213B34"))
-                p.setPen(QPen(QColor("#345A4D"), 1))
-            p.drawRoundedRect(rect, 4, 4)
-            if rect.width() >= 26:
-                p.setPen(QColor("#07130F") if active else QColor("#D4E8DE"))
-                p.drawText(
-                    rect.adjusted(4, 0, -3, 0),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    _short_text(self._cues[idx].text, max(2, int(rect.width() // 9))),
-                )
-            if selected:
-                p.setPen(QPen(QColor("#DFFFC1"), 1.4))
-                p.setBrush(QColor("#DFFFC1"))
-                for edge_ms in (start, end):
-                    if view_start <= edge_ms <= self._view_end_ms:
-                        hx = self._x_for_ms(edge_ms)
-                        p.drawRoundedRect(QRectF(hx - 2.5, 73, 5, 24), 2.5, 2.5)
+        p.drawPixmap(0, 0, self._ensure_cue_layer())
+        self._paint_active_overlay(p)
         # 播放头
         if view_start <= self._position_ms <= self._view_end_ms:
             px = self._x_for_ms(self._position_ms)
@@ -581,11 +792,6 @@ class SubtitleTimelineWidget(QWidget):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor("#FFCF70"))
             p.drawEllipse(QRectF(px - 4, 2, 8, 8))
-        p.setPen(QColor("#81998E"))
-        start_text = format_srt_time(view_start)[:11]
-        end_text = format_srt_time(self._view_end_ms)[:11]
-        p.drawText(QRectF(left, self.height() - 15, 90, 13), Qt.AlignmentFlag.AlignLeft, start_text)
-        p.drawText(QRectF(right - 90, self.height() - 15, 90, 13), Qt.AlignmentFlag.AlignRight, end_text)
         p.end()
 
     def mousePressEvent(self, event) -> None:  # noqa: N802
@@ -727,6 +933,7 @@ class FindReplaceDialog(QDialog):
         self.all_button.clicked.connect(lambda: self.replaceAll.emit(self.find_edit.text(), self.replace_edit.text()))
         close_btn.clicked.connect(self.close)
         self.find_edit.returnPressed.connect(self.find_button.click)
+        retranslate_widget_tree(self)
 
 
 class ExportDialog(QDialog):
@@ -791,6 +998,7 @@ class ExportDialog(QDialog):
         self.style_combo.currentIndexChanged.connect(self._update_style_desc)
         self._update_style_desc()
         self._on_format_changed()
+        retranslate_widget_tree(self)
 
     def format_id(self) -> str:
         return str(self.format_combo.currentData())
@@ -813,12 +1021,16 @@ class ExportDialog(QDialog):
 
     def _update_style_desc(self, *_args) -> None:
         style = STYLE_BY_ID.get(self.style_id())
-        self.style_desc.setText(style.description if style is not None and self.format_combo.currentData() in {"ass", "ssa"} else "SRT / VTT / LRC / JSON 不使用 ASS 样式模板。")
+        self.style_desc.setText(
+            tr(style.description)
+            if style is not None and self.format_combo.currentData() in {"ass", "ssa"}
+            else tr("SRT / VTT / LRC / JSON 不使用 ASS 样式模板。")
+        )
 
     def _browse(self) -> None:
         ext = self._format_ext()
-        label = next((lbl for f, lbl, _e in EXPORT_FORMATS if f == self.format_id()), "字幕文件")
-        path, _ = QFileDialog.getSaveFileName(self, "导出字幕到", self.path_edit.text().strip(), label)
+        label = next((tr(lbl) for f, lbl, _e in EXPORT_FORMATS if f == self.format_id()), tr("字幕文件"))
+        path, _ = QFileDialog.getSaveFileName(self, tr("导出字幕到"), self.path_edit.text().strip(), label)
         if path:
             if Path(path).suffix == "":
                 path += ext
@@ -844,6 +1056,15 @@ class SubtitleEditorDialog(QDialog):
 
     saved = Signal(str, int)
 
+    @property
+    def _undo_stack(self):
+        """兼容旧测试/调用：历史栈现在保存的是增量区间而非整表快照。"""
+        return self._history._undo_stack
+
+    @property
+    def _redo_stack(self):
+        return self._history._redo_stack
+
     def __init__(
         self,
         parent: QWidget | None,
@@ -864,16 +1085,20 @@ class SubtitleEditorDialog(QDialog):
     ):
         super().__init__(parent)
         self.setObjectName("subtitleEditor")
-        self.setWindowTitle(f"字幕编辑器 · {APP_NAME}")
+        self.setWindowTitle(tr("字幕编辑器 · 帧语", "Subtitle editor · FrameVoice"))
         self.setModal(True)
         self.resize(1260, 900)
         self.setMinimumSize(1080, 760)
 
         self.srt_path = Path(srt_path)
         self.media_path = Path(media_path) if media_path else None
+        self._is_video = bool(is_video)
         self.txt_path = Path(txt_path) if txt_path else None
         self.max_line_chars = max(1, int(max_line_chars))
         self._quality_cache = SubtitleQualityCache(max_line_chars=self.max_line_chars)
+        self._history = SubtitleHistory(max_entries=200)
+        self._search_index = SubtitleSearchIndex()
+        self._energy_envelope: EnergyEnvelope | None = None
         self.draft_dir = Path(draft_dir) if draft_dir is not None else get_data_dir() / "editor_drafts"
         self._draft_path = draft_file_path(self.draft_dir, self.srt_path)
         self._autosave_interval_ms = max(200, int(autosave_interval_ms))
@@ -891,7 +1116,7 @@ class SubtitleEditorDialog(QDialog):
                 stat = self.srt_path.stat()
                 raw = self.srt_path.read_text(encoding="utf-8-sig")
             except OSError as exc:
-                raise SubtitleEditError(f"无法读取字幕文件：{exc}") from exc
+                raise SubtitleEditError(tr("无法读取字幕文件：{error}", "Could not read subtitle file: {error}", error=exc)) from exc
             self._base_mtime_ns = int(stat.st_mtime_ns)
             self._base_size = int(stat.st_size)
             file_cues = parse_srt(raw)
@@ -903,17 +1128,19 @@ class SubtitleEditorDialog(QDialog):
             restore = draft_restore
             if restore is None:
                 restore = ask_confirm(
-                    parent, "发现未保存的字幕草稿",
-                    f"检测到「{self.srt_path.name}」上次有未保存的修改（草稿时间：{draft.updated_at or '未知'}）。\n\n是否恢复这些修改？",
-                    confirm_text="恢复草稿", cancel_text="丢弃草稿",
+                    parent, tr("发现未保存的字幕草稿", "Unsaved subtitle draft found"),
+                    tr(
+                        "检测到「{name}」上次有未保存的修改（草稿时间：{updated}）。\n\n是否恢复这些修改？",
+                        "Found unsaved changes for “{name}” from the previous session (draft time: {updated}).\n\nRestore these changes?",
+                        name=self.srt_path.name, updated=draft.updated_at or tr("未知", "Unknown"),
+                    ),
+                    confirm_text=tr("恢复草稿", "Restore draft"), cancel_text=tr("丢弃草稿", "Discard draft"),
                 )
             if restore:
                 self.cues = list(draft.cues)
                 self._recovered_draft = True
             else:
                 delete_editor_draft(self.draft_dir, self.srt_path)
-        self._undo_stack: list[list[Cue]] = []
-        self._redo_stack: list[list[Cue]] = []
         self._last_text_edit: tuple[int, float] | None = None
         self._updating_table = False
         self._updating_timeline_scroll = False
@@ -937,15 +1164,20 @@ class SubtitleEditorDialog(QDialog):
         self.saved_count = len(self.cues)
 
         self._build_ui(is_video=is_video, enable_media=enable_media)
+        retranslate_widget_tree(self)
         self._install_shortcuts()
         self._refresh_table(selected=0 if self.cues else -1)
         self._setup_autosave()
         self._start_waveform_loader(enable_media=enable_media)
         self._update_dirty_state()
         if self._recovered_draft:
-            self._set_status("已恢复上次未保存的草稿，请检查后按 Ctrl+S 保存", tone="warn")
+            self._set_status(tr("已恢复上次未保存的草稿，请检查后按 Ctrl+S 保存"), tone="warn")
         else:
-            self._set_status(f"已载入 {len(self.cues)} 条字幕" if self.cues else "还没有字幕，点击“新字幕”开始编辑", tone="muted")
+            self._set_status(
+                tr("已载入 {count} 条字幕", "Loaded {count} subtitles", count=len(self.cues))
+                if self.cues else tr("还没有字幕，点击“新字幕”开始编辑"),
+                tone="muted",
+            )
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self, *, is_video: bool, enable_media: bool) -> None:
@@ -959,6 +1191,7 @@ class SubtitleEditorDialog(QDialog):
         title.setObjectName("dialogTitle")
         header.addWidget(title)
         file_label = QLabel(self.srt_path.name)
+        file_label.setProperty("_fv_no_i18n", True)
         file_label.setObjectName("editorFileLabel")
         file_label.setToolTip(str(self.srt_path))
         header.addWidget(file_label)
@@ -1014,6 +1247,27 @@ class SubtitleEditorDialog(QDialog):
         batch_row.addWidget(selection_hint)
         root.addLayout(batch_row)
 
+        tool_row = QHBoxLayout()
+        tool_row.setSpacing(6)
+        tool_label = QLabel("字幕工具")
+        tool_label.setObjectName("editorHint")
+        tool_row.addWidget(tool_label)
+        self.btn_word_align = QPushButton("逐词对齐…")
+        self.btn_word_align.setToolTip("结合音频能量低谷估算每个词 / 汉字的起止时间，并导出逐词 JSON（近似对齐）")
+        self.btn_translate = QPushButton("翻译字幕…")
+        self.btn_translate.setToolTip("调用已配置的 API 将字幕翻译为其他语言，可生成双语字幕（可撤销）")
+        self.btn_burn = QPushButton("烧录字幕…")
+        self.btn_burn.setToolTip("把当前字幕与样式永久烧录进视频画面，导出新的 MP4（不修改源视频）")
+        for btn in (self.btn_word_align, self.btn_translate, self.btn_burn):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            tool_row.addWidget(btn)
+        tool_row.addStretch(1)
+        word_note = QLabel("逐词对齐为音频启发式估算 · 原文件不会被覆盖")
+        word_note.setObjectName("editorHint")
+        tool_row.addWidget(word_note)
+        root.addLayout(tool_row)
+
         self.btn_add.clicked.connect(self._add_cue)
         self.btn_delete.clicked.connect(self._delete_cue)
         self.btn_split.clicked.connect(self._split_selected_cue)
@@ -1028,6 +1282,9 @@ class SubtitleEditorDialog(QDialog):
         self.btn_extend.clicked.connect(lambda: self._batch_resize(50))
         self.btn_shrink.clicked.connect(lambda: self._batch_resize(-50))
         self.btn_batch_delete.clicked.connect(self._batch_delete)
+        self.btn_word_align.clicked.connect(self._open_word_alignment_export)
+        self.btn_translate.clicked.connect(self._open_translate_dialog)
+        self.btn_burn.clicked.connect(self._open_burn_dialog)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
@@ -1158,7 +1415,7 @@ class SubtitleEditorDialog(QDialog):
         self.media_hint.setObjectName("editorMediaHint")
         self.media_hint.setWordWrap(True)
         if self.media_path is not None:
-            self.media_hint.setText(f"预览：{self.media_path.name}")
+            self.media_hint.setText(tr("预览：{name}", "Preview: {name}", name=self.media_path.name))
             self.media_hint.setToolTip(str(self.media_path))
         else:
             self.media_hint.setText("没有可用的媒体路径，仅编辑字幕")
@@ -1260,11 +1517,11 @@ class SubtitleEditorDialog(QDialog):
             if self.media_path is not None and self.media_path.is_file():
                 self._player.setSource(QUrl.fromLocalFile(str(self.media_path)))
             elif self.media_path is not None:
-                self.media_hint.setText(f"找不到媒体文件：{self.media_path.name}")
+                self.media_hint.setText(tr("找不到媒体文件：{name}", "Media file not found: {name}", name=self.media_path.name))
         except Exception as exc:  # 媒体后端不可用时降级为纯字幕编辑
             self._player = None
             self._audio = None
-            self.media_hint.setText(f"媒体预览不可用：{redact_text(exc, limit=120)}")
+            self.media_hint.setText(tr("媒体预览不可用：{error}", "Media preview unavailable: {error}", error=redact_text(exc, limit=120)))
 
     def _build_edit_panel(self) -> QWidget:
         panel = QWidget()
@@ -1275,6 +1532,30 @@ class SubtitleEditorDialog(QDialog):
         self.list_label = QLabel("字幕列表")
         self.list_label.setObjectName("editorSectionLabel")
         lay.addWidget(self.list_label)
+        filter_row = QHBoxLayout()
+        filter_row.setSpacing(6)
+        self.search_edit = QLineEdit()
+        self.search_edit.setObjectName("subtitleSearch")
+        self.search_edit.setPlaceholderText("搜索字幕文本…")
+        self.search_edit.setClearButtonEnabled(True)
+        self.search_edit.setToolTip("实时搜索字幕文本；索引仅在本机内存中，不联网")
+        filter_row.addWidget(self.search_edit, 1)
+        self.case_sensitive_check = QCheckBox("Aa")
+        self.case_sensitive_check.setToolTip("区分大小写")
+        filter_row.addWidget(self.case_sensitive_check)
+        self.filter_combo = QComboBox()
+        self.filter_combo.setObjectName("subtitleFilter")
+        self.filter_combo.addItem("全部字幕", "all")
+        self.filter_combo.addItem("有质量问题", "issues")
+        self.filter_combo.addItem("仅错误", "error")
+        self.filter_combo.addItem("仅警告", "warning")
+        self.filter_combo.setToolTip("按实时质量检查结果筛选字幕")
+        filter_row.addWidget(self.filter_combo)
+        self.filter_count_label = QLabel()
+        self.filter_count_label.setObjectName("editorHint")
+        self.filter_count_label.setMinimumWidth(68)
+        filter_row.addWidget(self.filter_count_label)
+        lay.addLayout(filter_row)
         self._table_model = SubtitleTableModel(self, self)
         self.table = SubtitleTableView()
         self.table.setModel(self._table_model)
@@ -1304,6 +1585,9 @@ class SubtitleEditorDialog(QDialog):
             lambda index: self._on_table_cell_clicked(index.row(), index.column())
         )
         lay.addWidget(self.table, 1)
+        self.search_edit.textChanged.connect(self._on_search_changed)
+        self.case_sensitive_check.toggled.connect(self._on_case_sensitive_changed)
+        self.filter_combo.currentIndexChanged.connect(self._on_quality_filter_changed)
 
         self.text_label = QLabel("选中字幕文本（Enter 在光标处拆分，Shift+Enter 换行）")
         self.text_label.setObjectName("editorHint")
@@ -1347,6 +1631,7 @@ class SubtitleEditorDialog(QDialog):
 
     def _start_waveform_loader(self, *, enable_media: bool) -> None:
         if not enable_media or self.media_path is None or not self.media_path.is_file():
+            self._energy_envelope = None
             self.timeline.set_waveform(None)
             return
         try:
@@ -1357,11 +1642,13 @@ class SubtitleEditorDialog(QDialog):
                 size=self._wave_signature[0], mtime_ns=self._wave_signature[1],
             )
             if cached is not None:
+                self._energy_envelope = cached
                 self.timeline.set_waveform(cached)
                 return
         except OSError:
             self._wave_signature = None
         self.timeline.set_waveform_loading(True)
+        self._energy_envelope = None
         worker = WaveformWorker(self.media_path, self._media_tools, self)
         worker.loaded.connect(self._on_waveform_loaded, Qt.ConnectionType.QueuedConnection)
         self._wave_worker = worker
@@ -1380,7 +1667,9 @@ class SubtitleEditorDialog(QDialog):
                 )
             except OSError:
                 pass
+        self._energy_envelope = envelope if isinstance(envelope, EnergyEnvelope) else None
         self.timeline.set_waveform(envelope)
+        self._sync_actions()
 
     def _stop_waveform_loader(self) -> None:
         worker = self._wave_worker
@@ -1424,7 +1713,18 @@ class SubtitleEditorDialog(QDialog):
         model = self.table.selectionModel()
         if model is None:
             return []
-        return sorted({idx.row() for idx in model.selectedRows() if 0 <= idx.row() < len(self.cues)})
+        rows: set[int] = set()
+        for idx in model.selectedRows():
+            source = self._table_model.source_row(idx.row())
+            if 0 <= source < len(self.cues):
+                rows.add(source)
+        return sorted(rows)
+
+    def _source_row(self, view_row: int) -> int:
+        return self._table_model.source_row(int(view_row))
+
+    def _view_row(self, source_row: int) -> int:
+        return self._table_model.view_row(int(source_row))
 
     def _selected_index(self) -> int:
         rows = self._selected_rows()
@@ -1447,15 +1747,26 @@ class SubtitleEditorDialog(QDialog):
         cue = self.cues[row] if row >= 0 else None
         can_split = cue is not None and cue.start_ms < self._position_ms < cue.end_ms and len("".join(cue.text.split())) >= 2
         self.btn_split.setEnabled(can_split)
-        self.btn_undo.setEnabled(bool(self._undo_stack))
-        self.btn_redo.setEnabled(bool(self._redo_stack))
+        self.btn_undo.setEnabled(self._history.can_undo)
+        self.btn_redo.setEnabled(self._history.can_redo)
         self.btn_save.setEnabled(self._dirty)
         self.btn_add.setEnabled(not (self._video_duration_ms > 0 and self._position_ms >= self._video_duration_ms))
         for btn in (self.btn_batch_left, self.btn_batch_right, self.btn_extend, self.btn_shrink, self.btn_batch_delete):
             btn.setEnabled(bool(rows))
-        selected_text = f" · 已选 {len(rows)} 条" if len(rows) > 1 else ""
-        self.count_label.setText(f"{len(self.cues)} 条字幕{selected_text}")
-        self.list_label.setText(f"字幕列表 · {len(self.cues)} 条{selected_text}")
+        media_ready = self.media_path is not None and self.media_path.is_file()
+        self.btn_translate.setEnabled(bool(self.cues))
+        self.btn_word_align.setEnabled(bool(self.cues) and self._energy_envelope is not None)
+        self.btn_burn.setEnabled(
+            bool(self.cues) and self._is_video and media_ready and self._video_duration_ms > 0
+        )
+        selected_text = tr(" · 已选 {count} 条", " · {count} selected", count=len(rows)) if len(rows) > 1 else ""
+        self.count_label.setText(tr("{count} 条字幕{selected}", "{count} subtitles{selected}", count=len(self.cues), selected=selected_text))
+        self.list_label.setText(tr("字幕列表 · {count} 条{selected}", "Subtitle list · {count} cues{selected}", count=len(self.cues), selected=selected_text))
+        if hasattr(self, "filter_count_label"):
+            self.filter_count_label.setText(tr(
+                "显示 {visible} / {total}", "Showing {visible} / {total}",
+                visible=self._table_model.rowCount(), total=len(self.cues),
+            ))
 
     def _update_dirty_state(self) -> None:
         dirty = tuple(self.cues) != self._saved_cues
@@ -1463,33 +1774,88 @@ class SubtitleEditorDialog(QDialog):
         self._dirty = dirty
         if changed:
             if dirty:
-                self._set_status("● 有未保存的修改", tone="warn")
+                self._set_status(tr("● 有未保存的修改", "● Unsaved changes"), tone="warn")
             else:
-                self._set_status(f"已保存 · {len(self.cues)} 条字幕", tone="success")
+                self._set_status(tr("已保存 · {count} 条字幕", "Saved · {count} subtitles", count=len(self.cues)), tone="success")
         self._sync_actions()
 
     def _record_undo(self, text_row: int | None = None) -> None:
         now = time.monotonic()
-        if (
-            text_row is not None
-            and self._last_text_edit is not None
-            and self._last_text_edit[0] == text_row
-            and now - self._last_text_edit[1] <= 1.2
-        ):
+        # 防御性收尾：正常情况下每个编辑动作写入后都会立即调用 _commit_undo。
+        if self._history._pending_before is not None:
+            self._history.commit(self.cues, now=now)
+        key = ("text", int(text_row)) if text_row is not None else None
+        self._history.begin(self.cues, coalesce_key=key, now=now)
+        if text_row is not None:
             self._last_text_edit = (text_row, now)
         else:
-            self._undo_stack.append(list(self.cues))
-            if len(self._undo_stack) > 200:
-                del self._undo_stack[0]
-            self._last_text_edit = (text_row, now) if text_row is not None else None
-        self._redo_stack.clear()
+            self._last_text_edit = None
+
+    def _commit_undo(self) -> None:
+        self._history.commit(self.cues, now=time.monotonic())
+
+    def _on_search_changed(self, *_args) -> None:
+        self._apply_table_filter(preserve_selection=True)
+
+    def _on_case_sensitive_changed(self, checked: bool) -> None:
+        self._search_index.case_sensitive = bool(checked)
+        self._apply_table_filter(preserve_selection=True)
+
+    def _on_quality_filter_changed(self, *_args) -> None:
+        self._apply_table_filter(preserve_selection=True)
+
+    def _apply_table_filter(self, *, preserve_selection: bool = False) -> None:
+        """把文本索引结果与质量筛选求交，再交给虚拟化模型显示。"""
+        if not hasattr(self, "_table_model"):
+            return
+        previous = self._selected_rows() if preserve_selection else []
+        query = self.search_edit.text() if hasattr(self, "search_edit") else ""
+        mode = str(self.filter_combo.currentData()) if hasattr(self, "filter_combo") else "all"
+        rows = self._search_index.search(query)
+        issues = getattr(self, "_quality_issues", [])
+        if mode != "all":
+            if mode == "issues":
+                rows = [r for r in rows if r < len(issues) and bool(issues[r])]
+            elif mode == "error":
+                rows = [r for r in rows if r < len(issues) and any(i.severity == "error" for i in issues[r])]
+            elif mode == "warning":
+                rows = [r for r in rows if r < len(issues) and any(i.severity == "warning" for i in issues[r])]
+        filtered = rows if query or mode != "all" else None
+        self._table_model.set_filtered_rows(filtered)
+        visible_count = self._table_model.rowCount()
+        if hasattr(self, "filter_count_label"):
+            self.filter_count_label.setText(tr(
+                "显示 {visible} / {total}", "Showing {visible} / {total}",
+                visible=visible_count, total=len(self.cues),
+            ))
+        if preserve_selection:
+            visible_previous = [r for r in previous if self._view_row(r) >= 0]
+            self._select_rows(visible_previous, scroll=False)
+        else:
+            self._sync_actions()
+
+    def _reveal_source_row(self, row: int) -> bool:
+        """查找/时间轴定位到被筛选隐藏的字幕时，清除筛选并显示目标行。"""
+        if not (0 <= row < len(self.cues)):
+            return False
+        if self._view_row(row) < 0:
+            self.search_edit.blockSignals(True)
+            self.filter_combo.blockSignals(True)
+            self.search_edit.clear()
+            self.filter_combo.setCurrentIndex(0)
+            self.search_edit.blockSignals(False)
+            self.filter_combo.blockSignals(False)
+            self._apply_table_filter(preserve_selection=False)
+        return self._view_row(row) >= 0
 
     def _refresh_table(self, selected: int | list[int] | None = None) -> None:
         previous_rows = self._selected_rows()
+        self._search_index.rebuild(self.cues)
         self._updating_table = True
         self._table_model.refresh_all()
         self._updating_table = False
         self._refresh_quality()
+        self._apply_table_filter(preserve_selection=False)
         duration = self._timeline_duration()
         self._video_duration_ms = max(self._video_duration_ms, 0)
         self.time_slider.blockSignals(True)
@@ -1503,15 +1869,7 @@ class SubtitleEditorDialog(QDialog):
             rows = [selected] if 0 <= selected < len(self.cues) else []
         else:
             rows = sorted({int(r) for r in selected if 0 <= int(r) < len(self.cues)})
-        if rows:
-            self._select_rows(rows, scroll=len(rows) == 1)
-        else:
-            self._syncing_selection = True
-            self.table.selectionModel().clearSelection()
-            self.table.selectionModel().clearCurrentIndex()
-            self._syncing_selection = False
-            self._load_text_editor(-1)
-            self.timeline.set_selected([])
+        self._select_rows(rows, scroll=len(rows) == 1)
         self._active_index = -1
         self._update_active_index(scroll=False)
         self._sync_actions()
@@ -1522,13 +1880,20 @@ class SubtitleEditorDialog(QDialog):
         warnings = self._quality_cache.warning_count
         self._table_model.refresh_quality()
         if errors:
-            self.quality_label.setText(f"质量检查：{errors} 个错误 · {warnings} 个警告")
+            self.quality_label.setText(
+                tr("质量检查：{errors} 个错误 · {warnings} 个警告", "Quality check: {errors} errors · {warnings} warnings", errors=errors, warnings=warnings)
+                if errors != 1 or warnings != 1 else
+                tr("质量检查：1 个错误 · 1 个警告", "Quality check: 1 error · 1 warning")
+            )
             tone = "danger"
         elif warnings:
-            self.quality_label.setText(f"质量检查：{warnings} 个警告")
+            self.quality_label.setText(
+                tr("质量检查：1 个警告", "Quality check: 1 warning") if warnings == 1 else
+                tr("质量检查：{warnings} 个警告", "Quality check: {warnings} warnings", warnings=warnings)
+            )
             tone = "warn"
         else:
-            self.quality_label.setText("质量检查：全部通过 ✓")
+            self.quality_label.setText(tr("质量检查：全部通过 ✓"))
             tone = "success"
         self.quality_label.setProperty("tone", tone)
         style = self.quality_label.style()
@@ -1542,10 +1907,13 @@ class SubtitleEditorDialog(QDialog):
         row = self._selected_index()
         issues = self._quality_issues[row] if 0 <= row < len(getattr(self, "_quality_issues", [])) else ()
         if not issues:
-            self.issue_label.setText("当前条：格式正常" if row >= 0 else "")
+            self.issue_label.setText(tr("当前条：格式正常") if row >= 0 else "")
             self.issue_label.setProperty("tone", "ok")
         else:
-            lines = [("错误：" if i.severity == "error" else "建议：") + i.message for i in issues]
+            lines = [
+                (tr("错误：") if i.severity == "error" else tr("建议：")) + localize_issue_message(i)
+                for i in issues
+            ]
             self.issue_label.setText("\n".join(lines))
             self.issue_label.setProperty("tone", "danger" if any(i.severity == "error" for i in issues) else "warn")
         style = self.issue_label.style()
@@ -1557,16 +1925,19 @@ class SubtitleEditorDialog(QDialog):
     def _select_row(self, row: int, *, scroll: bool = True) -> None:
         if not (0 <= row < len(self.cues)):
             return
+        view = self._view_row(row)
+        if view < 0:
+            return
         self._syncing_selection = True
         model = self.table.selectionModel()
         model.clearSelection()
         model.setCurrentIndex(
-            self.table.model().index(row, 1),
+            self.table.model().index(view, 1),
             QItemSelectionModel.SelectionFlag.ClearAndSelect | QItemSelectionModel.SelectionFlag.Rows,
         )
         if scroll:
             self.table.scrollTo(
-                self.table.model().index(row, 0),
+                self.table.model().index(view, 0),
                 QAbstractItemView.ScrollHint.PositionAtCenter,
             )
         self._syncing_selection = False
@@ -1576,7 +1947,7 @@ class SubtitleEditorDialog(QDialog):
         self._sync_actions()
 
     def _select_rows(self, rows: list[int], *, scroll: bool = False) -> None:
-        rows = sorted({r for r in rows if 0 <= r < len(self.cues)})
+        rows = sorted({r for r in rows if 0 <= r < len(self.cues) and self._view_row(r) >= 0})
         if not rows:
             self._syncing_selection = True
             self.table.clearSelection()
@@ -1593,15 +1964,15 @@ class SubtitleEditorDialog(QDialog):
         model = self.table.selectionModel()
         flags = QItemSelectionModel.SelectionFlag.Select | QItemSelectionModel.SelectionFlag.Rows
         for row in rows:
-            model.select(self.table.model().index(row, 0), flags)
+            model.select(self.table.model().index(self._view_row(row), 0), flags)
         if scroll:
             self.table.scrollTo(
-                self.table.model().index(rows[0], 0),
+                self.table.model().index(self._view_row(rows[0]), 0),
                 QAbstractItemView.ScrollHint.EnsureVisible,
             )
         self._syncing_selection = False
         self._load_text_editor(-1)
-        self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+        self.text_edit.setPlaceholderText(self._multi_selection_placeholder(len(rows)))
         self.timeline.set_selected(rows)
         self._update_issue_label()
         self._sync_actions()
@@ -1610,14 +1981,21 @@ class SubtitleEditorDialog(QDialog):
         self._loading_text = True
         if 0 <= row < len(self.cues):
             self.text_edit.setEnabled(True)
-            self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
+            self.text_edit.setPlaceholderText(tr("在上方列表选择一条字幕，然后在这里编辑文本……"))
             self.text_edit.setPlainText(self.cues[row].text)
         else:
             self.text_edit.setEnabled(False)
             if len(self._selected_rows()) <= 1:
-                self.text_edit.setPlaceholderText("在上方列表选择一条字幕，然后在这里编辑文本……")
+                self.text_edit.setPlaceholderText(tr("在上方列表选择一条字幕，然后在这里编辑文本……"))
             self.text_edit.setPlainText("")
         self._loading_text = False
+
+    def _multi_selection_placeholder(self, count: int) -> str:
+        return tr(
+            "已选择 {count} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）",
+            "{count} subtitles selected: use the bulk actions above (shift, extend/shorten or delete)",
+            count=count,
+        )
 
     # ------------------------------------------------------------- timeline
     def _apply_position_ui(self) -> None:
@@ -1639,10 +2017,12 @@ class SubtitleEditorDialog(QDialog):
         self._active_index = idx
         self._table_model.refresh_background(old, idx)
         if scroll and idx >= 0:
-            self.table.scrollTo(
-                self.table.model().index(idx, 0),
-                QAbstractItemView.ScrollHint.EnsureVisible,
-            )
+            view = self._view_row(idx)
+            if view >= 0:
+                self.table.scrollTo(
+                    self.table.model().index(view, 0),
+                    QAbstractItemView.ScrollHint.EnsureVisible,
+                )
 
     def _seek_to(self, ms: int) -> None:
         duration = self._timeline_duration()
@@ -1656,6 +2036,7 @@ class SubtitleEditorDialog(QDialog):
 
     def _on_timeline_cue_clicked(self, index: int) -> None:
         if 0 <= index < len(self.cues):
+            self._reveal_source_row(index)
             self._select_row(index, scroll=True)
 
     def _on_timeline_view_changed(self, start_ms: int, end_ms: int, zoom: float) -> None:
@@ -1676,11 +2057,12 @@ class SubtitleEditorDialog(QDialog):
         self._updating_timeline_scroll = False
         self.timeline_scroll.setEnabled(zoom > 1.0 + 1e-9)
         if zoom <= 1.0 + 1e-9:
-            self.zoom_label.setText("缩放 1.0× · 全长")
+            self.zoom_label.setText(tr("缩放 1.0× · 全长"))
         else:
-            self.zoom_label.setText(
-                f"缩放 {zoom:.1f}× · {format_timecode(start_ms)[3:]} – {format_timecode(end_ms)[3:]}"
-            )
+            self.zoom_label.setText(tr(
+                "缩放 {zoom:.1f}× · {start} – {end}", "Zoom {zoom:.1f}× · {start} – {end}",
+                zoom=zoom, start=format_timecode(start_ms)[3:], end=format_timecode(end_ms)[3:],
+            ))
 
     def _on_timeline_scroll(self, value: int) -> None:
         if self._updating_timeline_scroll:
@@ -1702,7 +2084,11 @@ class SubtitleEditorDialog(QDialog):
         changed = start_ms if start_ms != old.start_ms else end_ms
         self._seek_to(changed)
         self._set_status(
-            f"正在拖动第 {index + 1} 条字幕边界：{format_timecode(start_ms)} → {format_timecode(end_ms)}",
+            tr(
+                "正在拖动第 {index} 条字幕边界：{start} → {end}",
+                "Dragging boundary of subtitle {index}: {start} → {end}",
+                index=index + 1, start=format_timecode(start_ms), end=format_timecode(end_ms),
+            ),
             tone="warn",
         )
 
@@ -1715,19 +2101,24 @@ class SubtitleEditorDialog(QDialog):
             return
         self._record_undo()
         self.cues[index] = Cue(start_ms, end_ms, old.text)
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=index)
         boundary = start_ms if start_ms != old.start_ms else end_ms
         self._seek_to(boundary)
         self._set_status(
-            f"已调整第 {index + 1} 条字幕：{format_timecode(start_ms)} → {format_timecode(end_ms)}（Ctrl+Z 可撤销）",
+            tr(
+                "已调整第 {index} 条字幕：{start} → {end}（Ctrl+Z 可撤销）",
+                "Adjusted subtitle {index}: {start} → {end} (Ctrl+Z to undo)",
+                index=index + 1, start=format_timecode(start_ms), end=format_timecode(end_ms),
+            ),
             tone="warn",
         )
 
     # ---------------------------------------------------------- media player
     def _toggle_play(self) -> None:
         if self._player is None:
-            self._set_status("当前为无媒体预览模式，仅支持编辑与时间轴定位", tone="muted")
+            self._set_status(tr("当前为无媒体预览模式，仅支持编辑与时间轴定位", "Media preview is unavailable; editing and timeline navigation are still available"), tone="muted")
             return
         self._on_speed_changed(self.speed_combo.currentText())
         if self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState:
@@ -1745,9 +2136,9 @@ class SubtitleEditorDialog(QDialog):
 
     def _on_playback_state(self, state) -> None:
         if QMediaPlayer is not None and state == QMediaPlayer.PlaybackState.PlayingState:
-            self.btn_play.setText("⏸ 暂停")
+            self.btn_play.setText(tr("⏸ 暂停", "⏸ Pause"))
         else:
-            self.btn_play.setText("▶ 播放")
+            self.btn_play.setText(tr("▶ 播放"))
 
     def _on_player_position(self, position: int) -> None:
         self._handle_playback_position(position)
@@ -1814,7 +2205,7 @@ class SubtitleEditorDialog(QDialog):
             return
         self._loop_index = row
         self._seek_to(self.cues[row].start_ms)
-        self._set_status(f"循环播放第 {row + 1} 条字幕", tone="muted")
+        self._set_status(tr("循环播放第 {index} 条字幕", "Looping subtitle {index}", index=row + 1), tone="muted")
 
     def _on_auto_pause_toggled(self, checked: bool) -> None:
         if checked:
@@ -1830,8 +2221,11 @@ class SubtitleEditorDialog(QDialog):
             self._apply_position_ui()
 
     def _on_player_error(self, *args) -> None:
-        detail = redact_text(args[-1] if args else "未知错误", limit=120)
-        self.media_hint.setText(f"媒体预览不可用：{detail or '格式不受当前 Qt 媒体后端支持'}")
+        detail = redact_text(args[-1] if args else tr("未知错误", "Unknown error"), limit=120)
+        self.media_hint.setText(tr(
+            "媒体预览不可用：{detail}", "Media preview unavailable: {detail}",
+            detail=detail or tr("格式不受当前 Qt 媒体后端支持", "the format is not supported by the current Qt media backend"),
+        ))
 
     def _on_slider_pressed(self) -> None:
         pass
@@ -1859,24 +2253,25 @@ class SubtitleEditorDialog(QDialog):
         row = rows[0] if len(rows) == 1 else -1
         self._load_text_editor(row)
         if len(rows) > 1:
-            self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+            self.text_edit.setPlaceholderText(self._multi_selection_placeholder(len(rows)))
         self.timeline.set_selected(rows)
         self._update_issue_label()
         self._sync_actions()
 
     def _on_table_cell_clicked(self, row: int, _column: int) -> None:
-        if self._syncing_selection or not (0 <= row < len(self.cues)):
+        source = self._source_row(row)
+        if self._syncing_selection or not (0 <= source < len(self.cues)):
             return
         rows = self._selected_rows()
         if len(rows) == 1:
-            self._load_text_editor(row)
+            self._load_text_editor(source)
             self._update_issue_label()
         else:
             self._load_text_editor(-1)
-            self.text_edit.setPlaceholderText(f"已选择 {len(rows)} 条字幕：可使用上方批量操作（整体移动、延长/缩短或删除）")
+            self.text_edit.setPlaceholderText(self._multi_selection_placeholder(len(rows)))
         self.timeline.set_selected(rows)
         self._sync_actions()
-        self._seek_to(self.cues[row].start_ms)
+        self._seek_to(self.cues[source].start_ms)
 
     def _apply_time_edit(self, row: int, col: int, text: str) -> bool:
         if not (0 <= row < len(self.cues)) or col not in (1, 2):
@@ -1886,24 +2281,32 @@ class SubtitleEditorDialog(QDialog):
             parsed = parse_timecode(text)
             start, end = (parsed, old.end_ms) if col == 1 else (old.start_ms, parsed)
             if end <= start:
-                raise SubtitleEditError("结束时间必须晚于开始时间")
+                raise SubtitleEditError(tr("结束时间必须晚于开始时间", "End time must be later than start time"))
             if row > 0 and start < self.cues[row - 1].end_ms:
-                raise SubtitleEditError(f"开始时间不能早于上一条结束时间 {format_timecode(self.cues[row - 1].end_ms)}")
+                raise SubtitleEditError(tr(
+                    "开始时间不能早于上一条结束时间 {time}", "Start time cannot be earlier than the previous end time {time}",
+                    time=format_timecode(self.cues[row - 1].end_ms),
+                ))
             if row + 1 < len(self.cues) and end > self.cues[row + 1].start_ms:
-                raise SubtitleEditError(f"结束时间不能晚于下一条开始时间 {format_timecode(self.cues[row + 1].start_ms)}")
+                raise SubtitleEditError(tr(
+                    "结束时间不能晚于下一条开始时间 {time}", "End time cannot be later than the next start time {time}",
+                    time=format_timecode(self.cues[row + 1].start_ms),
+                ))
             new_cue = Cue(start, end, old.text)
         except SubtitleEditError as exc:
-            self._set_status(f"时间修改无效：{exc}", tone="danger")
+            self._set_status(tr("时间修改无效：{error}", "Invalid time edit: {error}", error=localize_core_error(exc)), tone="danger")
             return False
         if start == old.start_ms and end == old.end_ms:
             return True
         self._record_undo()
         self.cues[row] = new_cue
+        self._commit_undo()
         self._update_dirty_state()
         self._table_model.refresh_row(row)
         self._refresh_quality()
+        self._apply_table_filter(preserve_selection=True)
         self._seek_to(new_cue.start_ms)
-        self._set_status(f"已更新第 {row + 1} 条时间码", tone="warn" if self._dirty else "muted")
+        self._set_status(tr("已更新第 {index} 条时间码", "Updated timecode for subtitle {index}", index=row + 1), tone="warn" if self._dirty else "muted")
         return True
 
     def _on_text_changed(self) -> None:
@@ -1918,6 +2321,8 @@ class SubtitleEditorDialog(QDialog):
             return
         self._record_undo(text_row=row)
         self.cues[row] = Cue(old.start_ms, old.end_ms, new_text)
+        self._commit_undo()
+        self._search_index.update(self.cues)
         self._table_model.refresh_row(row)
         self.timeline.set_cues(self.cues, self._timeline_duration())
         self._refresh_quality()
@@ -1931,31 +2336,34 @@ class SubtitleEditorDialog(QDialog):
             self.cues, max_line_chars=self.max_line_chars, duration_ms=duration,
         )
         if not actions or fixed == self.cues:
-            self._set_status("质量检查没有发现可自动修复的问题", tone="muted")
+            self._set_status(tr("质量检查没有发现可自动修复的问题", "Quality check found no issues that can be fixed automatically"), tone="muted")
             return
         self._record_undo()
         self.cues = fixed
+        self._commit_undo()
         self._update_dirty_state()
         valid = [r for r in rows if r < len(self.cues)]
         if not valid and self.cues:
             valid = [0]
         self._refresh_table(selected=valid)
-        self._set_status("已自动修复：" + "；".join(actions) + "（Ctrl+Z 可撤销）", tone="warn")
+        details = tr("；", "; ").join(localize_autofix_action(action) for action in actions)
+        self._set_status(tr("已自动修复：{details}（Ctrl+Z 可撤销）", "Auto-fixed: {details} (Ctrl+Z to undo)", details=details), tone="warn")
 
     def _add_cue(self) -> None:
         try:
             new_cues, idx = insert_cue_at(self.cues, self._position_ms, self._timeline_duration() if self._video_duration_ms > 0 else 0)
         except SubtitleEditError as exc:
-            self._set_status(f"无法插入字幕：{exc}", tone="danger")
+            self._set_status(tr("无法插入字幕：{error}", "Could not insert subtitle: {error}", error=localize_core_error(exc)), tone="danger")
             return
         self._record_undo()
         self.cues = new_cues
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=idx)
         self._seek_to(self.cues[idx].start_ms)
         self.text_edit.setFocus()
         self.text_edit.selectAll()
-        self._set_status("已插入新字幕，可在下方直接修改文本", tone="warn")
+        self._set_status(tr("已插入新字幕，可在下方直接修改文本", "Inserted a new subtitle; edit its text below"), tone="warn")
 
     def _delete_cue(self) -> None:
         if len(self._selected_rows()) > 1:
@@ -1966,10 +2374,11 @@ class SubtitleEditorDialog(QDialog):
             return
         self._record_undo()
         removed = self.cues.pop(row)
+        self._commit_undo()
         self._update_dirty_state()
         next_row = min(row, len(self.cues) - 1)
         self._refresh_table(selected=next_row)
-        self._set_status(f"已删除字幕：{_short_text(removed.text, 24)}", tone="warn")
+        self._set_status(tr("已删除字幕：{text}", "Deleted subtitle: {text}", text=_short_text(removed.text, 24)), tone="warn")
 
     def _batch_shift(self, delta_ms: int) -> None:
         rows = self._selected_rows()
@@ -1978,15 +2387,20 @@ class SubtitleEditorDialog(QDialog):
         duration = self._video_duration_ms if self._video_duration_ms > 0 else None
         updated = shift_cues(self.cues, rows, delta_ms, duration_ms=duration)
         if updated == self.cues:
-            self._set_status("所选字幕已到达时间边界或紧邻未选中字幕，无法继续移动", tone="danger")
+            self._set_status(tr("所选字幕已到达时间边界或紧邻未选中字幕，无法继续移动", "The selected subtitles cannot move further because of a timeline boundary or an adjacent unselected cue"), tone="danger")
             return
         actual = updated[rows[0]].start_ms - self.cues[rows[0]].start_ms
         self._record_undo()
         self.cues = updated
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=rows)
-        direction = "前移" if actual < 0 else "后移"
-        self._set_status(f"已将 {len(rows)} 条字幕整体{direction} {abs(actual)} ms", tone="warn")
+        self._set_status(
+            tr("已将 {count} 条字幕整体前移 {delta} ms", "Shifted {count} subtitles earlier by {delta} ms", count=len(rows), delta=abs(actual))
+            if actual < 0 else
+            tr("已将 {count} 条字幕整体后移 {delta} ms", "Shifted {count} subtitles later by {delta} ms", count=len(rows), delta=abs(actual)),
+            tone="warn",
+        )
         self._seek_to(self.cues[rows[0]].start_ms)
 
     def _batch_resize(self, delta_ms: int) -> None:
@@ -1996,15 +2410,20 @@ class SubtitleEditorDialog(QDialog):
         duration = self._video_duration_ms if self._video_duration_ms > 0 else None
         updated = resize_cues(self.cues, rows, delta_ms, duration_ms=duration)
         if updated == self.cues:
-            self._set_status("所选字幕无法继续延长或缩短（受下一条字幕或最短时长限制）", tone="danger")
+            self._set_status(tr("所选字幕无法继续延长或缩短（受下一条字幕或最短时长限制）", "The selected subtitles cannot be extended or shortened further (limited by the next cue or minimum duration)"), tone="danger")
             return
         actual = updated[rows[0]].end_ms - self.cues[rows[0]].end_ms
         self._record_undo()
         self.cues = updated
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=rows)
-        action = "延长" if actual > 0 else "缩短"
-        self._set_status(f"已将 {len(rows)} 条字幕{action} {abs(actual)} ms", tone="warn")
+        self._set_status(
+            tr("已将 {count} 条字幕延长 {delta} ms", "Extended {count} subtitles by {delta} ms", count=len(rows), delta=abs(actual))
+            if actual > 0 else
+            tr("已将 {count} 条字幕缩短 {delta} ms", "Shortened {count} subtitles by {delta} ms", count=len(rows), delta=abs(actual)),
+            tone="warn",
+        )
 
     def _batch_delete(self) -> None:
         rows = self._selected_rows()
@@ -2013,10 +2432,11 @@ class SubtitleEditorDialog(QDialog):
         self._record_undo()
         for row in reversed(rows):
             self.cues.pop(row)
+        self._commit_undo()
         self._update_dirty_state()
         next_row = min(rows[0], len(self.cues) - 1)
         self._refresh_table(selected=next_row)
-        self._set_status(f"已删除所选 {len(rows)} 条字幕", tone="warn")
+        self._set_status(tr("已删除所选 {count} 条字幕", "Deleted {count} selected subtitles", count=len(rows)), tone="warn")
 
     def _split_selected_cue(self) -> None:
         row = self._selected_index()
@@ -2025,13 +2445,17 @@ class SubtitleEditorDialog(QDialog):
         try:
             left, right = split_cue(self.cues[row], self._position_ms)
         except SubtitleEditError as exc:
-            self._set_status(f"无法拆分：{exc}", tone="danger")
+            self._set_status(tr("无法拆分：{error}", "Could not split: {error}", error=localize_core_error(exc)), tone="danger")
             return
         self._record_undo()
         self.cues[row : row + 1] = [left, right]
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=row)
-        self._set_status(f"已在 {format_timecode(self._position_ms)} 拆分第 {row + 1} 条字幕", tone="warn")
+        self._set_status(tr(
+            "已在 {time} 拆分第 {index} 条字幕", "Split subtitle {index} at {time}",
+            time=format_timecode(self._position_ms), index=row + 1,
+        ), tone="warn")
 
     @staticmethod
     def _qt_position_to_python(text: str, qt_position: int) -> int:
@@ -2052,10 +2476,11 @@ class SubtitleEditorDialog(QDialog):
         try:
             left, right = split_cue_at_text(cue, index, at_ms)
         except SubtitleEditError as exc:
-            self._set_status(f"无法拆分：{exc}", tone="danger")
+            self._set_status(tr("无法拆分：{error}", "Could not split: {error}", error=localize_core_error(exc)), tone="danger")
             return False
         self._record_undo()
         self.cues[row : row + 1] = [left, right]
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=row + 1)
         self._seek_to(right.start_ms)
@@ -2063,9 +2488,13 @@ class SubtitleEditorDialog(QDialog):
         cursor = self.text_edit.textCursor()
         cursor.movePosition(QTextCursor.MoveOperation.Start)
         self.text_edit.setTextCursor(cursor)
-        source = "播放位置" if at_ms is not None else "文字比例估算"
+        source = tr("播放位置", "playhead position") if at_ms is not None else tr("文字比例估算", "estimated from text proportions")
         self._set_status(
-            f"已按 Enter 拆分为第 {row + 1}、{row + 2} 条字幕（时间边界 {format_timecode(right.start_ms)}，{source}）",
+            tr(
+                "已按 Enter 拆分为第 {first}、{second} 条字幕（时间边界 {time}，{source}）",
+                "Split with Enter into subtitles {first} and {second} (boundary {time}, {source})",
+                first=row + 1, second=row + 2, time=format_timecode(right.start_ms), source=source,
+            ),
             tone="warn",
         )
         return True
@@ -2077,47 +2506,48 @@ class SubtitleEditorDialog(QDialog):
         try:
             merged = merge_cues(self.cues[row], self.cues[row + 1])
         except SubtitleEditError as exc:
-            self._set_status(f"无法合并：{exc}", tone="danger")
+            self._set_status(tr("无法合并：{error}", "Could not merge: {error}", error=localize_core_error(exc)), tone="danger")
             return
         self._record_undo()
         self.cues[row : row + 2] = [merged]
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=row)
-        self._set_status("已与下一条合并，可在下方调整文本与时间", tone="warn")
+        self._set_status(tr("已与下一条合并，可在下方调整文本与时间", "Merged with the next subtitle; adjust its text and timing below"), tone="warn")
 
     def _undo(self) -> None:
-        if not self._undo_stack:
+        result = self._history.undo(self.cues)
+        if result is None:
             return
         rows = self._selected_rows()
-        self._redo_stack.append(list(self.cues))
-        self.cues = self._undo_stack.pop()
+        self.cues = result
         self._last_text_edit = None
         valid = [r for r in rows if r < len(self.cues)]
         if not valid and self.cues:
             valid = [min(max(rows[0] if rows else 0, 0), len(self.cues) - 1)]
         self._update_dirty_state()
         self._refresh_table(selected=valid)
-        self._set_status("已撤销", tone="warn" if self._dirty else "muted")
+        self._set_status(tr("已撤销", "Undone"), tone="warn" if self._dirty else "muted")
 
     def _redo(self) -> None:
-        if not self._redo_stack:
+        result = self._history.redo(self.cues)
+        if result is None:
             return
         rows = self._selected_rows()
-        self._undo_stack.append(list(self.cues))
-        self.cues = self._redo_stack.pop()
+        self.cues = result
         self._last_text_edit = None
         valid = [r for r in rows if r < len(self.cues)]
         if not valid and self.cues:
             valid = [min(max(rows[0] if rows else 0, 0), len(self.cues) - 1)]
         self._update_dirty_state()
         self._refresh_table(selected=valid)
-        self._set_status("已重做", tone="warn" if self._dirty else "muted")
+        self._set_status(tr("已重做", "Redone"), tone="warn" if self._dirty else "muted")
 
     # ------------------------------------------------------- find / replace
     def _import_subtitle_file(self) -> None:
         start_dir = str(self.srt_path.parent)
         path, _ = QFileDialog.getOpenFileName(
-            self, "导入已有字幕", start_dir, "SRT 字幕 (*.srt);;所有文件 (*)"
+            self, tr("导入已有字幕"), start_dir, tr("SRT 字幕 (*.srt);;所有文件 (*)"),
         )
         if path:
             self._import_subtitle_path(path)
@@ -2127,24 +2557,31 @@ class SubtitleEditorDialog(QDialog):
         try:
             imported = parse_srt(source.read_text(encoding="utf-8-sig"))
             if not imported:
-                raise SubtitleEditError("字幕文件中没有可导入的字幕条目")
+                raise SubtitleEditError(tr("字幕文件中没有可导入的字幕条目", "The subtitle file contains no importable cues"))
         except (OSError, UnicodeError, SubtitleEditError) as exc:
-            show_warning(self, "无法导入字幕", f"读取字幕文件失败：\n{exc}")
+            show_warning(
+                self, tr("无法导入字幕", "Could not import subtitles"),
+                tr("读取字幕文件失败：\n{error}", "Could not read the subtitle file:\n{error}", error=localize_core_error(exc)),
+            )
             return False
         if self.cues or self._dirty:
             if not ask_confirm(
-                self, "导入字幕",
-                f"导入「{source.name}」将替换当前编辑器中的 {len(self.cues)} 条字幕。\n"
-                "导入后可用 Ctrl+Z 撤销，是否继续？",
-                confirm_text="导入替换", cancel_text="取消",
+                self, tr("导入字幕"),
+                tr(
+                    "导入「{name}」将替换当前编辑器中的 {count} 条字幕。\n导入后可用 Ctrl+Z 撤销，是否继续？",
+                    "Importing “{name}” will replace the {count} subtitles currently in the editor.\nYou can undo with Ctrl+Z after importing. Continue?",
+                    name=source.name, count=len(self.cues),
+                ),
+                confirm_text=tr("导入替换"), cancel_text=tr("取消"),
             ):
                 return False
         self._record_undo()
         self.cues = imported
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=0)
         self._seek_to(self.cues[0].start_ms)
-        self._set_status(f"已导入 {len(self.cues)} 条字幕，检查后按 Ctrl+S 保存", tone="warn")
+        self._set_status(tr("已导入 {count} 条字幕，检查后按 Ctrl+S 保存", "Imported {count} subtitles; review them and press Ctrl+S to save", count=len(self.cues)), tone="warn")
         return True
 
     def _open_find_replace(self) -> None:
@@ -2167,23 +2604,24 @@ class SubtitleEditorDialog(QDialog):
     def _find_next(self, needle: str) -> bool:
         needle = str(needle)
         if not needle or not self.cues:
-            self._set_status("请输入要查找的文字", tone="danger")
+            self._set_status(tr("请输入要查找的文字", "Enter text to find"), tone="danger")
             return False
         start = self._selected_index() + 1
         for offset in range(len(self.cues)):
             idx = (start + offset) % len(self.cues)
             if needle in self.cues[idx].text:
+                self._reveal_source_row(idx)
                 self._select_row(idx)
                 self._seek_to(self.cues[idx].start_ms)
-                self._set_status(f"找到第 {idx + 1} 条字幕", tone="muted")
+                self._set_status(tr("找到第 {index} 条字幕", "Found subtitle {index}", index=idx + 1), tone="muted")
                 return True
-        self._set_status(f"未找到“{_short_text(needle, 24)}”", tone="danger")
+        self._set_status(tr("未找到“{text}”", "“{text}” was not found", text=_short_text(needle, 24)), tone="danger")
         return False
 
     def _replace_current(self, needle: str, replacement: str) -> bool:
         needle = str(needle)
         if not needle:
-            self._set_status("请输入要查找的文字", tone="danger")
+            self._set_status(tr("请输入要查找的文字", "Enter text to find"), tone="danger")
             return False
         row = self._selected_index()
         if not (0 <= row < len(self.cues)) or needle not in self.cues[row].text:
@@ -2193,36 +2631,218 @@ class SubtitleEditorDialog(QDialog):
         if new_text != old.text:
             self._record_undo()
             self.cues[row] = Cue(old.start_ms, old.end_ms, new_text)
+            self._commit_undo()
             self._update_dirty_state()
             self._refresh_table(selected=row)
-            self._set_status(f"已替换第 {row + 1} 条字幕中的 1 处文本", tone="warn")
+            self._set_status(tr("已替换第 {index} 条字幕中的 1 处文本", "Replaced 1 occurrence in subtitle {index}", index=row + 1), tone="warn")
         return True
 
     def _replace_all(self, needle: str, replacement: str) -> int:
         needle = str(needle)
         if not needle:
-            self._set_status("请输入要查找的文字", tone="danger")
+            self._set_status(tr("请输入要查找的文字", "Enter text to find"), tone="danger")
             return 0
         total = sum(c.text.count(needle) for c in self.cues)
         if total <= 0:
-            self._set_status(f"未找到“{_short_text(needle, 24)}”", tone="danger")
+            self._set_status(tr("未找到“{text}”", "“{text}” was not found", text=_short_text(needle, 24)), tone="danger")
             return 0
         rows = self._selected_rows()
         self._record_undo()
         self.cues = [Cue(c.start_ms, c.end_ms, c.text.replace(needle, str(replacement))) for c in self.cues]
+        self._commit_undo()
         self._update_dirty_state()
         self._refresh_table(selected=rows)
-        self._set_status(f"已替换 {total} 处文本", tone="warn")
+        self._set_status(tr("已替换 {count} 处文本", "Replaced {count} occurrences", count=total), tone="warn")
         return total
+
+    # ------------------------------------------------------ subtitle tools
+    def _open_burn_dialog(self) -> None:
+        if self.media_path is None or not self.media_path.is_file():
+            self._set_status(tr("找不到源视频，无法烧录字幕", "Source video was not found; subtitles cannot be burned"), tone="danger")
+            return
+        if not self._is_video or self._video_duration_ms <= 0:
+            self._set_status(tr("当前文件不是可烧录的视频", "The current file is not a video that can be burned"), tone="danger")
+            return
+        if not self.cues:
+            self._set_status(tr("还没有字幕可烧录", "There are no subtitles to burn yet"), tone="danger")
+            return
+        dialog = BurnSubtitleDialog(self, self.media_path)
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            return
+        options = dialog.options()
+        dialog.deleteLater()
+        if options is None:
+            return
+        if options.output_path.exists():
+            if not ask_confirm(
+                self, tr("覆盖已有文件", "Overwrite existing file"),
+                tr("输出视频已存在：\n{path}\n\n是否覆盖？", "The output video already exists:\n{path}\n\nOverwrite it?", path=options.output_path),
+                confirm_text=tr("覆盖导出", "Overwrite and export"), cancel_text=tr("取消"),
+            ):
+                return
+        self._burn_subtitles_to(options.output_path, style_id=options.style_id)
+
+    def _burn_subtitles_to(self, path: str | os.PathLike, *, style_id: str = "classic") -> bool:
+        if self.media_path is None or not self.media_path.is_file():
+            self._set_status(tr("找不到源视频，无法烧录字幕", "Source video was not found; subtitles cannot be burned"), tone="danger")
+            return False
+        if not self.cues:
+            self._set_status(tr("还没有字幕可烧录", "There are no subtitles to burn yet"), tone="danger")
+            return False
+        target = Path(path)
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.setEnabled(False)
+        self._set_status(tr("正在把字幕烧录进视频，请稍候…", "Burning subtitles into the video, please wait…"), tone="warn")
+        QApplication.processEvents()
+        try:
+            result = burn_subtitles(
+                self.media_path, target, self.cues,
+                style_id=style_id, title=self.srt_path.stem, tools=self._media_tools,
+            )
+        except Exception as exc:
+            self._set_status(tr("字幕烧录失败：{error}", "Subtitle burn failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
+            return False
+        finally:
+            self.setEnabled(True)
+            QApplication.restoreOverrideCursor()
+        style = STYLE_BY_ID.get(result.style_id)
+        style_label = tr("（{style}）", " ({style})", style=tr(style.label)) if style is not None else ""
+        self._set_status(tr(
+            "字幕烧录完成{style}：{path} · {count} 条字幕",
+            "Subtitle burn complete{style}: {path} · {count} subtitles",
+            style=style_label, path=result.output_path, count=result.cue_count,
+        ), tone="success")
+        return True
+
+    def _open_translate_dialog(self) -> None:
+        if not self.cues:
+            self._set_status(tr("还没有字幕可翻译", "There are no subtitles to translate yet"), tone="danger")
+            return
+        dialog = TranslateDialog(self, has_selection=bool(self._selected_rows()))
+        if dialog.exec() != QDialog.DialogCode.Accepted:
+            dialog.deleteLater()
+            return
+        options = dialog.options()
+        dialog.deleteLater()
+        if options is not None:
+            self._translate_subtitles(options)
+
+    def _translate_subtitles(self, options, *, api_key: str | None = None) -> int:
+        """翻译弹窗的可测试入口；只有文字会发送到用户配置的接口。"""
+        if not self.cues:
+            self._set_status(tr("还没有字幕可翻译", "There are no subtitles to translate yet"), tone="danger")
+            return 0
+        if api_key is None:
+            api_key, _source = SettingsStore().get_api_key()
+        if not api_key:
+            self._set_status(tr("翻译需要 API Key，请先在右上角“设置”中配置", "Translation needs an API Key; configure one in Settings at the top right first"), tone="danger")
+            return 0
+        previous_rows = self._selected_rows()
+        rows = previous_rows if options.selected_only else list(range(len(self.cues)))
+        if not rows:
+            self._set_status(tr("没有选中可翻译的字幕", "No subtitles are selected for translation"), tone="danger")
+            return 0
+        source_cues = [self.cues[i] for i in rows]
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        self.setEnabled(False)
+
+        def report_progress(done: int, total: int) -> None:
+            self._set_status(tr(
+                "正在翻译字幕：已完成 {done} / {total} 条（仅发送字幕文字）…",
+                "Translating subtitles: {done} / {total} complete (text only)…",
+                done=done, total=total,
+            ), tone="warn")
+            QApplication.processEvents()
+
+        self._set_status(tr("正在翻译 {count} 条字幕（仅发送字幕文字）…", "Translating {count} subtitles (text only)…", count=len(rows)), tone="warn")
+        QApplication.processEvents()
+        try:
+            translated = translate_cues(
+                source_cues,
+                target_language=options.target_language,
+                api_key=str(api_key),
+                mode=options.mode,
+                progress=report_progress,
+            )
+            if len(translated) != len(rows):
+                raise TranslationError(tr("翻译结果数量与请求不一致，未应用任何修改", "Translation result count did not match the request; no changes were applied"))
+        except TranslationError as exc:
+            self._set_status(tr("翻译失败：{error}", "Translation failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
+            return 0
+        except Exception as exc:
+            self._set_status(tr("翻译失败：{error}", "Translation failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
+            return 0
+        finally:
+            self.setEnabled(True)
+            QApplication.restoreOverrideCursor()
+        self._record_undo()
+        for index, cue in zip(rows, translated):
+            self.cues[index] = cue
+        self._commit_undo()
+        self._update_dirty_state()
+        selected_after = rows if options.selected_only else previous_rows
+        self._refresh_table(selected=selected_after)
+        if options.mode == "bilingual":
+            status = tr("已生成双语字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} bilingual subtitles (Ctrl+Z to undo)", count=len(rows))
+        else:
+            status = tr("已生成译文字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} translated subtitles (Ctrl+Z to undo)", count=len(rows))
+        self._set_status(status, tone="warn")
+        return len(rows)
+
+    def _open_word_alignment_export(self) -> None:
+        if not self.cues:
+            self._set_status(tr("还没有字幕可对齐", "There are no subtitles to align yet"), tone="danger")
+            return
+        if self._energy_envelope is None:
+            self._set_status(tr("音频波形尚未加载完成，暂时无法进行能量低谷对齐", "The audio waveform has not loaded yet; energy-valley alignment is not available"), tone="danger")
+            return
+        default = self.srt_path.with_name(self.srt_path.stem + "_words.json")
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("导出逐词对齐 JSON", "Export word-alignment JSON"), str(default),
+            tr("逐词对齐 JSON (*.json);;所有文件 (*)", "Word-alignment JSON (*.json);;All files (*)"),
+        )
+        if path:
+            if not Path(path).suffix:
+                path += ".json"
+            self._export_word_alignment(path)
+
+    def _export_word_alignment(self, path: str | os.PathLike) -> bool:
+        if not self.cues:
+            self._set_status(tr("还没有字幕可对齐", "There are no subtitles to align yet"), tone="danger")
+            return False
+        try:
+            alignments = align_cues_words(self.cues, self._energy_envelope)
+            save_word_alignment(path, self.cues, alignments)
+        except (OSError, ValueError) as exc:
+            self._set_status(tr("逐词对齐导出失败：{error}", "Word-alignment export failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
+            return False
+        self._last_word_alignments = alignments
+        word_count = sum(len(item.words) for item in alignments)
+        snapped = sum(item.snapped_boundaries for item in alignments)
+        self._last_word_alignment_path = Path(path)
+        if snapped:
+            self._set_status(tr(
+                "已导出逐词近似对齐：{count} 个词/字，其中 {snapped} 个边界吸附到音频能量低谷 · {path}",
+                "Exported approximate word alignment: {count} words/characters, with {snapped} boundaries snapped to audio energy valleys · {path}",
+                count=word_count, snapped=snapped, path=path,
+            ), tone="success")
+        else:
+            self._set_status(tr(
+                "已导出逐词近似对齐：{count} 个词/字，按口播权重估算 · {path}",
+                "Exported approximate word alignment: {count} words/characters estimated by spoken weight · {path}",
+                count=word_count, path=path,
+            ), tone="success")
+        return True
 
     # ---------------------------------------------------------- save / close
     def _open_video_clip_dialog(self) -> None:
         if self.media_path is None or not self.media_path.is_file():
-            self._set_status("找不到源视频，无法剪辑", tone="danger")
+            self._set_status(tr("找不到源视频，无法剪辑", "Source video was not found; trimming is unavailable"), tone="danger")
             return
         duration = self._timeline_duration()
         if duration <= 0:
-            self._set_status("无法确定视频时长，不能剪辑", tone="danger")
+            self._set_status(tr("无法确定视频时长，不能剪辑", "The video duration is unknown; trimming is unavailable"), tone="danger")
             return
         dialog = VideoClipDialog(
             self, source_path=self.media_path, duration_ms=duration,
@@ -2237,12 +2857,13 @@ class SubtitleEditorDialog(QDialog):
             return
         if options.output_path.exists():
             if not ask_confirm(
-                self, "覆盖已有文件", f"输出文件已存在：\n{options.output_path}\n\n是否覆盖？",
-                confirm_text="覆盖导出", cancel_text="取消",
+                self, tr("覆盖已有文件", "Overwrite existing file"),
+                tr("输出文件已存在：\n{path}\n\n是否覆盖？", "The output file already exists:\n{path}\n\nOverwrite it?", path=options.output_path),
+                confirm_text=tr("覆盖导出", "Overwrite and export"), cancel_text=tr("取消"),
             ):
                 return
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self._set_status("正在剪辑视频，请稍候…", tone="warn")
+        self._set_status(tr("正在剪辑视频，请稍候…", "Trimming video, please wait…"), tone="warn")
         QApplication.processEvents()
         try:
             result = edit_video(
@@ -2252,7 +2873,7 @@ class SubtitleEditorDialog(QDialog):
                 cues=self.cues, tools=self._media_tools,
             )
         except Exception as exc:
-            self._set_status(f"视频剪辑失败：{exc}", tone="danger")
+            self._set_status(tr("视频剪辑失败：{error}", "Video trim failed: {error}", error=exc), tone="danger")
             return
         finally:
             QApplication.restoreOverrideCursor()
@@ -2261,18 +2882,19 @@ class SubtitleEditorDialog(QDialog):
             srt_out = options.output_path.with_suffix(".srt")
             try:
                 save_srt_file(srt_out, result.cues)
-                srt_note = f"，字幕 {len(result.cues)} 条已同步"
+                srt_note = tr("，字幕 {count} 条已同步", ", {count} subtitle cues synced", count=len(result.cues))
             except Exception as exc:
-                self._set_status(f"视频已导出，但字幕保存失败：{exc}", tone="danger")
+                self._set_status(tr("视频已导出，但字幕保存失败：{error}", "Video exported, but saving subtitles failed: {error}", error=exc), tone="danger")
                 return
-        action = "删除区间并拼接" if options.delete else "片段导出"
-        self._set_status(
-            f"视频剪辑完成（{action}）：{result.output_path}{srt_note}", tone="success"
-        )
+        action = tr("删除区间并拼接", "delete range and join") if options.delete else tr("片段导出", "clip export")
+        self._set_status(tr(
+            "视频剪辑完成（{action}）：{path}{note}", "Video trim complete ({action}): {path}{note}",
+            action=action, path=result.output_path, note=srt_note,
+        ), tone="success")
 
     def _open_export_dialog(self) -> None:
         if not self.cues:
-            self._set_status("还没有字幕可导出", tone="danger")
+            self._set_status(tr("还没有字幕可导出", "There are no subtitles to export yet"), tone="danger")
             return
         dialog = ExportDialog(self, self.srt_path)
         if dialog.exec() != QDialog.DialogCode.Accepted:
@@ -2287,13 +2909,13 @@ class SubtitleEditorDialog(QDialog):
     ) -> bool:
         target = Path(path)
         if not self.cues:
-            self._set_status("还没有字幕可导出", tone="danger")
+            self._set_status(tr("还没有字幕可导出", "There are no subtitles to export yet"), tone="danger")
             return False
         if confirm_overwrite and target.exists():
             if not ask_confirm(
-                self, "覆盖已有文件",
-                f"目标文件已存在：\n{target}\n\n是否覆盖？",
-                confirm_text="覆盖导出", cancel_text="取消",
+                self, tr("覆盖已有文件", "Overwrite existing file"),
+                tr("目标文件已存在：\n{path}\n\n是否覆盖？", "The target file already exists:\n{path}\n\nOverwrite it?", path=target),
+                confirm_text=tr("覆盖导出", "Overwrite and export"), cancel_text=tr("取消"),
             ):
                 return False
         try:
@@ -2302,18 +2924,18 @@ class SubtitleEditorDialog(QDialog):
                 title=self.srt_path.stem, style_id=style_id,
             )
         except (SubtitleEditError, OSError, ValueError) as exc:
-            self._set_status(f"导出失败：{exc}", tone="danger")
+            self._set_status(tr("导出失败：{error}", "Export failed: {error}", error=localize_core_error(exc)), tone="danger")
             return False
         style_label = ""
         if fmt in {"ass", "ssa"}:
             style = STYLE_BY_ID.get(style_id)
-            style_label = f"（{style.label}）" if style is not None else ""
-        self._set_status(f"已导出 {fmt.upper()}{style_label}：{target}", tone="success")
+            style_label = tr("（{style}）", " ({style})", style=tr(style.label)) if style is not None else ""
+        self._set_status(tr("已导出 {format}{style}：{path}", "Exported {format}{style}: {path}", format=fmt.upper(), style=style_label, path=target), tone="success")
         return True
 
     def _save(self) -> bool:
         if self._is_new_file and not self.cues:
-            self._set_status("至少添加或导入一条字幕后才能保存", tone="danger")
+            self._set_status(tr("至少添加或导入一条字幕后才能保存", "Add or import at least one subtitle before saving"), tone="danger")
             return False
         txt = self.txt_path if self.sync_txt_check.isChecked() else None
         try:
@@ -2321,7 +2943,7 @@ class SubtitleEditorDialog(QDialog):
                 self.srt_path, self.cues, txt_path=txt, create_txt=self._create_txt
             )
         except (SubtitleEditError, OSError) as exc:
-            self._set_status(f"保存失败：{exc}", tone="danger")
+            self._set_status(tr("保存失败：{error}", "Save failed: {error}", error=localize_core_error(exc)), tone="danger")
             return False
         self._saved_cues = tuple(self.cues)
         self._dirty = False
@@ -2335,7 +2957,8 @@ class SubtitleEditorDialog(QDialog):
         self.was_saved = True
         self.saved_count = count
         self.saved.emit(str(self.srt_path), count)
-        self._set_status(f"已保存 · {count} 条字幕" + ("（TXT 稿已同步）" if txt is not None and txt.is_file() else ""), tone="success")
+        note = tr("（TXT 稿已同步）", " (TXT transcript synced)") if txt is not None and txt.is_file() else ""
+        self._set_status(tr("已保存 · {count} 条字幕{note}", "Saved · {count} subtitles{note}", count=count, note=note), tone="success")
         self._sync_actions()
         return True
 
@@ -2358,8 +2981,8 @@ class SubtitleEditorDialog(QDialog):
         if not self._dirty:
             return True
         return ask_confirm(
-            self, "未保存的修改", "字幕有尚未保存的修改，确定放弃并关闭吗？",
-            confirm_text="放弃修改", cancel_text="继续编辑",
+            self, tr("未保存的修改"), tr("字幕有尚未保存的修改，确定放弃并关闭吗？"),
+            confirm_text=tr("放弃修改"), cancel_text=tr("继续编辑"),
         )
 
     def reject(self) -> None:

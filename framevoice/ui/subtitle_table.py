@@ -7,26 +7,50 @@ from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QTableView
 
 from ..core.subtitle_edit import format_timecode
+from ..common.i18n import localize_issue_message, tr
 
 _HEADERS = ("#", "开始", "结束", "字幕文本", "检查")
+
+
+def _localized_headers() -> tuple[str, ...]:
+    return (
+        "#",
+        tr("开始", "Start"),
+        tr("结束", "End"),
+        tr("字幕文本", "Subtitle text"),
+        tr("检查", "Check"),
+    )
 
 
 class SubtitleTableModel(QAbstractTableModel):
     def __init__(self, editor, parent=None):
         super().__init__(parent)
         self._editor = editor
+        self._filtered_rows: list[int] | None = None
+        self._filtered_positions: dict[int, int] | None = None
+
+    def source_row(self, view_row: int) -> int:
+        if self._filtered_rows is None:
+            return view_row
+        return self._filtered_rows[view_row] if 0 <= view_row < len(self._filtered_rows) else -1
+
+    def view_row(self, source_row: int) -> int:
+        if self._filtered_rows is None:
+            return source_row
+        return self._filtered_positions.get(source_row, -1) if self._filtered_positions is not None else -1
 
     def rowCount(self, parent: QModelIndex = QModelIndex()) -> int:
         if parent.isValid():
             return 0
-        return len(self._editor.cues)
+        return len(self._filtered_rows) if self._filtered_rows is not None else len(self._editor.cues)
 
     def columnCount(self, parent: QModelIndex = QModelIndex()) -> int:
         return 0 if parent.isValid() else len(_HEADERS)
 
     def headerData(self, section: int, orientation: Qt.Orientation, role: int = Qt.ItemDataRole.DisplayRole):
         if role == Qt.ItemDataRole.DisplayRole and orientation == Qt.Orientation.Horizontal:
-            return _HEADERS[section] if 0 <= section < len(_HEADERS) else None
+            headers = _localized_headers()
+            return headers[section] if 0 <= section < len(headers) else None
         return None
 
     def flags(self, index: QModelIndex):
@@ -42,9 +66,10 @@ class SubtitleTableModel(QAbstractTableModel):
         return issues[row] if 0 <= row < len(issues) else ()
 
     def data(self, index: QModelIndex, role: int = Qt.ItemDataRole.DisplayRole):
-        if not index.isValid() or not (0 <= index.row() < len(self._editor.cues)):
+        row = self.source_row(index.row())
+        if not index.isValid() or not (0 <= row < len(self._editor.cues)):
             return None
-        row, col = index.row(), index.column()
+        col = index.column()
         cue = self._editor.cues[row]
         if role in (Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole):
             if col == 0:
@@ -69,7 +94,7 @@ class SubtitleTableModel(QAbstractTableModel):
                 return cue.text
             if col == 4:
                 issues = self._issues(row)
-                return "\n".join(i.message for i in issues) or "格式正常"
+                return "\n".join(localize_issue_message(i) for i in issues) or tr("格式正常", "Format OK")
         elif role == Qt.ItemDataRole.ForegroundRole:
             if col == 0:
                 return QBrush(QColor("#8FB0A1"))
@@ -93,16 +118,37 @@ class SubtitleTableModel(QAbstractTableModel):
     def setData(self, index: QModelIndex, value, role: int = Qt.ItemDataRole.EditRole) -> bool:
         if role != Qt.ItemDataRole.EditRole or not index.isValid() or index.column() not in (1, 2):
             return False
-        return bool(self._editor._apply_time_edit(index.row(), index.column(), str(value)))
+        row = self.source_row(index.row())
+        return bool(self._editor._apply_time_edit(row, index.column(), str(value)))
+
+    def set_filtered_rows(self, rows: list[int] | None) -> None:
+        if rows is not None:
+            rows = sorted({int(r) for r in rows if 0 <= int(r) < len(self._editor.cues)})
+        self._filtered_rows = rows
+        self._filtered_positions = (
+            {source_row: view_row for view_row, source_row in enumerate(rows)}
+            if rows is not None
+            else None
+        )
+        self.beginResetModel()
+        self.endResetModel()
 
     def refresh_all(self) -> None:
+        if self._filtered_rows is not None:
+            self._filtered_rows = [r for r in self._filtered_rows if 0 <= r < len(self._editor.cues)]
+            self._filtered_positions = {
+                source_row: view_row for view_row, source_row in enumerate(self._filtered_rows)
+            }
         self.beginResetModel()
         self.endResetModel()
 
     def refresh_row(self, row: int) -> None:
         if 0 <= row < len(self._editor.cues):
+            view = self.view_row(row)
+            if view < 0:
+                return
             self.dataChanged.emit(
-                self.index(row, 0), self.index(row, len(_HEADERS) - 1),
+                self.index(view, 0), self.index(view, len(_HEADERS) - 1),
                 [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole,
                  Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole],
             )
@@ -110,15 +156,20 @@ class SubtitleTableModel(QAbstractTableModel):
     def refresh_quality(self) -> None:
         if not self._editor.cues:
             return
+        if self.rowCount() <= 0:
+            return
         self.dataChanged.emit(
-            self.index(0, 4), self.index(len(self._editor.cues) - 1, 4),
+            self.index(0, 4), self.index(self.rowCount() - 1, 4),
             [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.ForegroundRole],
         )
 
     def refresh_background(self, *rows: int) -> None:
         for row in {r for r in rows if 0 <= r < len(self._editor.cues)}:
+            view = self.view_row(row)
+            if view < 0:
+                continue
             self.dataChanged.emit(
-                self.index(row, 0), self.index(row, len(_HEADERS) - 1),
+                self.index(view, 0), self.index(view, len(_HEADERS) - 1),
                 [Qt.ItemDataRole.BackgroundRole],
             )
 

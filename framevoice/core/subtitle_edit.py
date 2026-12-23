@@ -8,6 +8,7 @@ import uuid
 import hashlib
 import json
 import math
+import time
 import unicodedata
 from array import array
 from dataclasses import dataclass
@@ -41,6 +42,129 @@ class EditorDraft:
     srt_path: str
     updated_at: str
     cues: tuple[Cue, ...]
+
+
+@dataclass
+class SubtitleDelta:
+    """一次编辑只覆盖的字幕区间；区间外的行通过原列表共享引用。"""
+
+    start: int
+    before: tuple[Cue, ...]
+    after: tuple[Cue, ...]
+
+
+class SubtitleHistory:
+    """按连续变化区间记录撤销/重做，不把整份字幕快照存进历史栈。"""
+
+    def __init__(self, max_entries: int = 200):
+        self.max_entries = max(1, int(max_entries))
+        self._undo_stack: list[SubtitleDelta] = []
+        self._redo_stack: list[SubtitleDelta] = []
+        self._pending_before: list[Cue] | None = None
+        self._pending_key = None
+        self._pending_time = 0.0
+        self._last_commit_key = None
+        self._last_commit_time = 0.0
+
+    def begin(self, cues: list[Cue], *, coalesce_key=None, now: float | None = None) -> None:
+        """在修改前记录基线；提交后只保留实际变化的切片。"""
+        self._pending_before = list(cues)
+        self._pending_key = coalesce_key
+        self._pending_time = time.monotonic() if now is None else float(now)
+
+    @staticmethod
+    def _diff(before: list[Cue], after: list[Cue]) -> SubtitleDelta | None:
+        prefix = 0
+        limit = min(len(before), len(after))
+        while prefix < limit and before[prefix] == after[prefix]:
+            prefix += 1
+        suffix = 0
+        while (
+            suffix < len(before) - prefix
+            and suffix < len(after) - prefix
+            and before[len(before) - 1 - suffix] == after[len(after) - 1 - suffix]
+        ):
+            suffix += 1
+        changed_before = tuple(before[prefix : len(before) - suffix])
+        changed_after = tuple(after[prefix : len(after) - suffix])
+        if not changed_before and not changed_after:
+            return None
+        return SubtitleDelta(prefix, changed_before, changed_after)
+
+    def commit(self, after_cues: list[Cue], *, now: float | None = None) -> bool:
+        """提交自上次 begin 以来的变化。方向无关的 diff 可正确处理插入/删除/替换。"""
+        before = self._pending_before
+        self._pending_before = None
+        if before is None:
+            return False
+        delta = self._diff(before, after_cues)
+        if delta is None:
+            return False
+        event_time = self._pending_time if now is None else float(now)
+        key = self._pending_key
+        if (
+            key is not None
+            and self._undo_stack
+            and self._last_commit_key == key
+            and self._undo_stack[-1].start == delta.start
+            and len(self._undo_stack[-1].after) == len(delta.before)
+            and self._undo_stack[-1].after == delta.before
+            and event_time - self._last_commit_time <= 1.2
+        ):
+            # 连续输入合并为一次撤销；before 保留最初文本，after 更新到最新文本。
+            self._undo_stack[-1].after = delta.after
+        else:
+            self._undo_stack.append(delta)
+            if len(self._undo_stack) > self.max_entries:
+                del self._undo_stack[0]
+        self._redo_stack.clear()
+        self._last_commit_key = key
+        self._last_commit_time = event_time
+        return True
+
+    def undo(self, current: list[Cue]) -> list[Cue] | None:
+        if not self._undo_stack:
+            return None
+        self._pending_before = None
+        delta = self._undo_stack.pop()
+        result = list(current)
+        result[delta.start : delta.start + len(delta.after)] = delta.before
+        self._redo_stack.append(delta)
+        self._last_commit_key = None
+        return result
+
+    def redo(self, current: list[Cue]) -> list[Cue] | None:
+        if not self._redo_stack:
+            return None
+        self._pending_before = None
+        delta = self._redo_stack.pop()
+        result = list(current)
+        result[delta.start : delta.start + len(delta.before)] = delta.after
+        self._undo_stack.append(delta)
+        self._last_commit_key = None
+        return result
+
+    def clear(self) -> None:
+        self._undo_stack.clear()
+        self._redo_stack.clear()
+        self._pending_before = None
+        self._last_commit_key = None
+
+    @property
+    def can_undo(self) -> bool:
+        return bool(self._undo_stack)
+
+    @property
+    def can_redo(self) -> bool:
+        return bool(self._redo_stack)
+
+    @property
+    def undo_count(self) -> int:
+        return len(self._undo_stack)
+
+    @property
+    def redo_count(self) -> int:
+        return len(self._redo_stack)
 
 
 def _ms_from_groups(hours: str, minutes: str, seconds: str, millis: str) -> int:
@@ -665,6 +789,14 @@ def delete_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLik
         draft_file_path(draft_dir, srt_path).unlink(missing_ok=True)
     except OSError:
         pass
+
+
+def search_cues(cues: list[Cue], query: str, *, case_sensitive: bool = False) -> list[int]:
+    """一次性搜索字幕文本并返回匹配下标；编辑器内使用可更新索引避免重复建索引。"""
+    from .subtitle_search import SubtitleSearchIndex
+
+    index = SubtitleSearchIndex(cues, case_sensitive=case_sensitive)
+    return index.search(str(query))
 
 
 def _reading_units(text: str) -> float:

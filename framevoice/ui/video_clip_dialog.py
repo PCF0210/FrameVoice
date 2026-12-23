@@ -11,6 +11,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..core.subtitle_edit import SubtitleEditError, format_timecode, parse_timecode
+from ..common.i18n import tr
 
 
 @dataclass(frozen=True)
@@ -26,7 +27,7 @@ class VideoClipOptions:
 class VideoClipDialog(QDialog):
     def __init__(self, parent: QWidget | None, *, source_path: Path, duration_ms: int, position_ms: int, srt_path: Path):
         super().__init__(parent)
-        self.setWindowTitle("简单视频剪辑")
+        self.setWindowTitle(tr("简单视频剪辑", "Quick video trim"))
         self.setModal(True)
         self.setMinimumWidth(540)
         self._source = Path(source_path)
@@ -37,10 +38,13 @@ class VideoClipDialog(QDialog):
         root = QVBoxLayout(self)
         root.setContentsMargins(22, 18, 22, 18)
         root.setSpacing(10)
-        title = QLabel("简单视频剪辑")
+        title = QLabel(tr("简单视频剪辑", "Quick video trim"))
         title.setObjectName("dialogBody")
         root.addWidget(title)
-        source = QLabel(f"源视频：{self._source.name} · 时长 {format_timecode(self._duration)}")
+        source = QLabel(tr(
+            "源视频：{name} · 时长 {duration}", "Source video: {name} · Duration {duration}",
+            name=self._source.name, duration=format_timecode(self._duration),
+        ))
         source.setObjectName("dialogMuted")
         source.setWordWrap(True)
         root.addWidget(source)
@@ -48,9 +52,9 @@ class VideoClipDialog(QDialog):
         form.setSpacing(8)
         self.action_combo = QComboBox()
         self.action_combo.setObjectName("exportCombo")
-        self.action_combo.addItem("导出 [入点, 出点) 片段", False)
-        self.action_combo.addItem("删除 [入点, 出点) 区间并拼接剩余部分", True)
-        form.addRow("剪辑方式", self.action_combo)
+        self.action_combo.addItem(tr("导出 [入点, 出点) 片段", "Export [in, out) clip"), False)
+        self.action_combo.addItem(tr("删除 [入点, 出点) 区间并拼接剩余部分", "Delete [in, out) and join remaining parts"), True)
+        form.addRow(tr("剪辑方式", "Action"), self.action_combo)
         start_in = min(max(0, self._position), max(0, self._duration - 100))
         end_out = min(self._duration, max(start_in + 5000, 5000)) if self._duration >= 5000 else self._duration
         if end_out <= start_in:
@@ -61,45 +65,48 @@ class VideoClipDialog(QDialog):
         self.out_edit.setPlaceholderText("HH:MM:SS,mmm")
         in_row = QHBoxLayout()
         in_row.addWidget(self.in_edit, 1)
-        self.btn_in_here = QPushButton("入点=播放头")
+        self.btn_in_here = QPushButton(tr("入点=播放头", "In = playhead"))
         self.btn_in_here.setProperty("class", "editorTool")
         self.btn_in_here.clicked.connect(lambda: self.in_edit.setText(format_timecode(self._position)))
         in_row.addWidget(self.btn_in_here)
-        form.addRow("入点", in_row)
+        form.addRow(tr("入点", "In point"), in_row)
         out_row = QHBoxLayout()
         out_row.addWidget(self.out_edit, 1)
-        self.btn_out_here = QPushButton("出点=播放头")
+        self.btn_out_here = QPushButton(tr("出点=播放头", "Out = playhead"))
         self.btn_out_here.setProperty("class", "editorTool")
         self.btn_out_here.clicked.connect(lambda: self.out_edit.setText(format_timecode(self._position)))
         out_row.addWidget(self.btn_out_here)
-        form.addRow("出点", out_row)
+        form.addRow(tr("出点", "Out point"), out_row)
         self.mode_combo = QComboBox()
         self.mode_combo.setObjectName("exportCombo")
-        self.mode_combo.addItem("精确重编码（剪辑准确，耗时较长）", "precise")
-        self.mode_combo.addItem("快速流复制（速度快，边界按关键帧）", "fast")
-        form.addRow("编码模式", self.mode_combo)
+        self.mode_combo.addItem(tr("精确重编码（剪辑准确，耗时较长）", "Accurate re-encode (frame-accurate, slower)"), "precise")
+        self.mode_combo.addItem(tr("快速流复制（速度快，边界按关键帧）", "Fast stream copy (quick, cuts at keyframes)"), "fast")
+        form.addRow(tr("编码模式", "Encoding mode"), self.mode_combo)
         out_file_row = QHBoxLayout()
         self.output_edit = QLineEdit(str(self._default_output(False)))
-        self.browse_button = QPushButton("浏览…")
+        self.browse_button = QPushButton(tr("浏览…", "Browse…"))
         self.browse_button.setProperty("class", "editorTool")
         self.browse_button.clicked.connect(self._browse)
         out_file_row.addWidget(self.output_edit, 1)
         out_file_row.addWidget(self.browse_button)
-        form.addRow("输出文件", out_file_row)
+        form.addRow(tr("输出文件", "Output file"), out_file_row)
         root.addLayout(form)
-        self.save_subs_check = QCheckBox("同时导出剪辑并重新对齐时间后的字幕 SRT")
+        self.save_subs_check = QCheckBox(tr("同时导出剪辑并重新对齐时间后的字幕 SRT", "Also export an SRT with cue timings remapped to the clip"))
         self.save_subs_check.setChecked(True)
         root.addWidget(self.save_subs_check)
-        hint = QLabel("提示：先关闭此窗口，把播放头移到目标位置再重新打开，可使用“入点/出点=播放头”。快速流复制仅用于保留片段，删除区间拼接会自动使用精确重编码。")
+        hint = QLabel(tr(
+            "提示：先关闭此窗口，把播放头移到目标位置再重新打开，可使用“入点/出点=播放头”。快速流复制仅用于保留片段，删除区间拼接会自动使用精确重编码。",
+            "Tip: close this window, move the playhead to the target position and reopen it to use “In/Out = playhead”. Fast stream copy is available only when keeping a clip; deleting a range always uses accurate re-encoding.",
+        ))
         hint.setObjectName("dialogMuted")
         hint.setWordWrap(True)
         root.addWidget(hint)
         buttons = QHBoxLayout()
         buttons.addStretch(1)
-        cancel = QPushButton("取消")
+        cancel = QPushButton(tr("取消", "Cancel"))
         cancel.setProperty("class", "ghost")
         cancel.clicked.connect(self.reject)
-        self.ok_button = QPushButton("开始导出")
+        self.ok_button = QPushButton(tr("开始导出", "Start export"))
         self.ok_button.setProperty("class", "primarySmall")
         self.ok_button.clicked.connect(self._confirm)
         buttons.addWidget(cancel)
@@ -120,7 +127,10 @@ class VideoClipDialog(QDialog):
         self.output_edit.setText(str(self._default_output(delete)))
 
     def _browse(self) -> None:
-        path, _ = QFileDialog.getSaveFileName(self, "视频输出文件", self.output_edit.text().strip(), "MP4 视频 (*.mp4);;所有文件 (*)")
+        path, _ = QFileDialog.getSaveFileName(
+            self, tr("视频输出文件", "Video output file"), self.output_edit.text().strip(),
+            tr("MP4 视频 (*.mp4);;所有文件 (*)", "MP4 video (*.mp4);;All files (*)"),
+        )
         if path:
             if Path(path).suffix == "":
                 path += ".mp4"
@@ -131,16 +141,16 @@ class VideoClipDialog(QDialog):
             start_ms = parse_timecode(self.in_edit.text())
             end_ms = parse_timecode(self.out_edit.text())
         except SubtitleEditError as exc:
-            self.setWindowTitle(f"时间格式错误：{exc}")
+            self.setWindowTitle(tr("时间格式错误：{error}", "Invalid time format: {error}", error=exc))
             return
         if end_ms <= start_ms:
-            self.setWindowTitle("出点必须晚于入点")
+            self.setWindowTitle(tr("出点必须晚于入点", "Out point must be after in point"))
             return
         if self._duration > 0 and end_ms > self._duration:
             end_ms = self._duration
         raw_out = self.output_edit.text().strip()
         if not raw_out:
-            self.setWindowTitle("请选择输出文件")
+            self.setWindowTitle(tr("请选择输出文件", "Choose an output file"))
             return
         output = Path(raw_out).expanduser()
         if not output.suffix:

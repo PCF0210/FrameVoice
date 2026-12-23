@@ -41,6 +41,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..common import constants
+from ..common.i18n import localize_core_error, tr
 from .theme import (
     ACCENT,
     ACCENT_2,
@@ -235,6 +236,7 @@ class ElidedLabel(QLabel):
 
     def __init__(self, text: str = "", parent: QWidget | None = None):
         super().__init__(parent)
+        self.setProperty("_fv_no_i18n", True)
         self._full_text = ""
         self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
         self.setMinimumWidth(50)
@@ -330,7 +332,7 @@ class Stepper(QWidget):
         self.minus = QPushButton("−")
         self.minus.setObjectName("stepBtn")
         self.minus.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.minus.setToolTip("减少每行字数")
+        self.minus.setToolTip(tr("减少每行字数", "Decrease character limit"))
         self.value_label = QLabel(str(self._value))
         self.value_label.setObjectName("stepValue")
         self.value_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -338,7 +340,7 @@ class Stepper(QWidget):
         self.plus = QPushButton("+")
         self.plus.setObjectName("stepBtn")
         self.plus.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.plus.setToolTip("增加每行字数")
+        self.plus.setToolTip(tr("增加每行字数", "Increase character limit"))
         layout.addWidget(self.minus)
         layout.addWidget(self.value_label)
         layout.addWidget(self.plus)
@@ -429,22 +431,25 @@ class DropZone(QFrame):
         col = QVBoxLayout()
         col.setSpacing(5)
         col.addStretch(1)
-        self.eyebrow = QLabel("DEEPSEEK ASR  ·  视频字幕工坊")
+        self.eyebrow = QLabel(tr("DEEPSEEK ASR  ·  视频字幕工坊", "DEEPSEEK ASR  ·  VIDEO SUBTITLE STUDIO"))
         self.eyebrow.setObjectName("dropEyebrow")
         col.addWidget(self.eyebrow)
-        title = QLabel("把视频拖到这里，开始写字幕")
+        title = QLabel(tr("把视频拖到这里，开始写字幕", "Drop a video here to start subtitling"))
         title.setObjectName("dropTitle")
         col.addWidget(title)
-        sub = QLabel("或点击选择文件 · 支持批量添加 · 视频与常见音频都可以")
+        sub = QLabel(tr(
+            "或点击选择文件 · 支持批量添加 · 视频与常见音频都可以",
+            "Or click to choose files · Batch import supported · Videos and common audio formats",
+        ))
         sub.setObjectName("dropSub")
         col.addWidget(sub)
         col.addSpacing(8)
         row = QHBoxLayout()
         row.setSpacing(10)
-        self.browse_button = QPushButton("＋  选择视频")
+        self.browse_button = QPushButton(tr("＋  选择视频", "+  Choose video"))
         self.browse_button.setProperty("class", "primarySmall")
         self.browse_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.browse_button.setToolTip("选择一个或多个视频 / 音频")
+        self.browse_button.setToolTip(tr("选择一个或多个视频 / 音频", "Choose one or more videos / audio files"))
         self.browse_button.clicked.connect(self.browseRequested.emit)
         row.addWidget(self.browse_button)
         chip = QLabel("MP4  MOV  MKV  WEBM  MP3  WAV")
@@ -452,7 +457,10 @@ class DropZone(QFrame):
         row.addWidget(chip, 0, Qt.AlignmentFlag.AlignVCenter)
         row.addStretch(1)
         col.addLayout(row)
-        hint = QLabel("视频留在本机，只有切出的音频片段会发送给 DeepSeek 识别。")
+        hint = QLabel(tr(
+            "视频留在本机，只有切出的音频片段会发送给 DeepSeek 识别。",
+            "Videos stay on this computer; only extracted audio chunks are sent to DeepSeek.",
+        ))
         hint.setObjectName("dropHint")
         col.addWidget(hint)
         col.addStretch(1)
@@ -566,10 +574,10 @@ class FileCard(QFrame):
         actions.setContentsMargins(0, 0, 0, 0)
         actions.setSpacing(4)
         actions.addStretch(1)
-        self.btn_secondary = QPushButton("打开目录")
-        self.btn_primary = QPushButton("打开字幕")
-        self.btn_extra = QPushButton("打开字幕")
-        self.btn_remove = QPushButton("移除")
+        self.btn_secondary = QPushButton(tr("打开目录", "Open folder"))
+        self.btn_primary = QPushButton(tr("打开字幕", "Open subtitle"))
+        self.btn_extra = QPushButton(tr("打开字幕", "Open subtitle"))
+        self.btn_remove = QPushButton(tr("移除", "Remove"))
         for btn in (self.btn_secondary, self.btn_extra, self.btn_primary, self.btn_remove):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             actions.addWidget(btn)
@@ -631,15 +639,17 @@ class FileCard(QFrame):
         if getattr(task, "size_bytes", None):
             meta_parts.append(format_size(task.size_bytes))
         if getattr(task, "is_video", None) is True:
-            meta_parts.append("视频")
+            meta_parts.append(tr("视频", "Video"))
         elif getattr(task, "is_video", None) is False:
-            meta_parts.append("音频")
-        self.meta_label.setText("  ·  ".join(meta_parts) if meta_parts else "读取媒体信息中…")
+            meta_parts.append(tr("音频", "Audio"))
+        self.meta_label.setText(
+            "  ·  ".join(meta_parts) if meta_parts else tr("读取媒体信息中…", "Reading media info…")
+        )
 
         tone = "muted"
         detail = ""
         detail_tone = "normal"
-        status = "● 等待识别"
+        status = tr("● 等待识别", "● Waiting for recognition")
         progress_visible = False
         progress_value = int(round(max(0.0, min(1.0, float(getattr(task, "progress", 0.0)))) * 1000))
         btn_primary = ("", "outline", False)
@@ -650,60 +660,72 @@ class FileCard(QFrame):
         completed = int(getattr(task, "completed_chunks", 0) or 0)
         total = int(getattr(task, "total_chunks", 0) or 0)
         if state == "waiting":
-            btn_primary = ("手动打字幕", "outline", True)
+            btn_primary = (tr("手动打字幕", "Type subtitles"), "outline", True)
             btn_remove_visible = True
         elif state == "analyzing":
             tone = "accent"
-            status = "● 分析音频…"
+            status = tr("● 分析音频…", "● Analyzing audio…")
             progress_visible = True
         elif state == "transcribing":
             tone = "accent"
-            status = f"● 识别中 {completed}/{total}" if total else "● 识别中"
+            status = (
+                tr("● 识别中 {completed}/{total}", "● Transcribing {completed}/{total}", completed=completed, total=total)
+                if total else tr("● 识别中", "● Transcribing")
+            )
             progress_visible = True
         elif state == "finalizing":
             tone = "accent"
-            status = "● 正在生成字幕…"
+            status = tr("● 正在生成字幕…", "● Generating subtitles…")
             progress_visible = True
         elif state == "done":
             cue_count = int(getattr(task, "cue_count", 0) or 0)
             tone = "success" if cue_count > 0 else "warn"
-            status = f"● 已完成 · {cue_count} 条字幕" if cue_count > 0 else "● 已完成 · 未检测到语音"
+            status = (
+                (tr("● 已完成 · 1 条字幕", "● Done · 1 subtitle") if cue_count == 1 else tr("● 已完成 · {count} 条字幕", "● Done · {count} subtitles", count=cue_count))
+                if cue_count > 0 else tr("● 已完成 · 未检测到语音", "● Done · No speech detected")
+            )
             if cue_count == 0:
-                detail = "没有识别到可用的语音内容，字幕文件为空。"
+                detail = tr("没有识别到可用的语音内容，字幕文件为空。", "No usable speech was detected; the subtitle file is empty.")
                 detail_tone = "warn"
-            btn_primary = ("编辑字幕", "primarySmall", True)
-            btn_extra = ("打开字幕", "outline", True)
-            btn_secondary = ("打开目录", "ghost", True)
+            btn_primary = (tr("编辑字幕", "Edit subtitles"), "primarySmall", True)
+            btn_extra = (tr("打开字幕", "Open subtitle"), "outline", True)
+            btn_secondary = (tr("打开目录", "Open folder"), "ghost", True)
         elif state == "partial":
             tone = "warn"
-            status = "● 部分完成 · 字幕已保存"
-            detail = getattr(task, "error", "") or "纯文本稿导出失败，可只重试导出文本。"
+            status = tr("● 部分完成 · 字幕已保存", "● Partially completed · Subtitles saved")
+            detail = localize_core_error(getattr(task, "error", "")) or tr("纯文本稿导出失败，可只重试导出文本。", "Plain-text export failed; retry only the text export.")
             detail_tone = "warn"
-            btn_primary = ("重试导出文本", "primarySmall", True)
-            btn_extra = ("编辑字幕", "outline", True)
-            btn_secondary = ("打开字幕", "outline", True)
+            btn_primary = (tr("重试导出文本", "Retry text export"), "primarySmall", True)
+            btn_extra = (tr("编辑字幕", "Edit subtitles"), "outline", True)
+            btn_secondary = (tr("打开字幕", "Open subtitle"), "outline", True)
             btn_remove_visible = True
         elif state == "failed":
             tone = "danger"
-            status = "● 识别失败"
-            detail = getattr(task, "error", "") or "识别失败，请重试。"
+            status = tr("● 识别失败", "● Recognition failed")
+            detail = localize_core_error(getattr(task, "error", "")) or tr("识别失败，请重试。", "Recognition failed. Please try again.")
             detail_tone = "danger"
-            btn_primary = ("重试", "outline", True)
+            btn_primary = (tr("重试", "Retry"), "outline", True)
             btn_remove_visible = True
         elif state == "paused":
             tone = "muted"
-            status = f"● 已暂停 · 已完成 {completed}/{total} 片" if total else "● 已暂停"
-            detail = "已保留识别进度，继续时不会重发已完成片段。"
+            status = (
+                tr("● 已暂停 · 已完成 {completed}/{total} 片", "● Paused · {completed}/{total} chunks done", completed=completed, total=total)
+                if total else tr("● 已暂停", "● Paused")
+            )
+            detail = tr("已保留识别进度，继续时不会重发已完成片段。", "Progress is saved; continuing will not resend finished chunks.")
             detail_tone = "muted"
-            btn_primary = ("继续", "outline", True)
+            btn_primary = (tr("继续", "Resume"), "outline", True)
             btn_remove_visible = True
         elif state == "needs_confirmation":
             tone = "warn"
             uncertain = int(getattr(task, "uncertain_count", 0) or len(getattr(task, "uncertain_chunks", ()) or ()))
-            status = f"● 待确认 · {uncertain} 个片段结果未知"
-            detail = "结果未知的片段重试可能再次计费；未确认前不会重发。"
+            status = (
+                tr("● 待确认 · 1 个片段结果未知", "● Needs confirmation · 1 chunk has an unknown result")
+                if uncertain == 1 else tr("● 待确认 · {count} 个片段结果未知", "● Needs confirmation · {count} chunks have unknown results", count=uncertain)
+            )
+            detail = tr("结果未知的片段重试可能再次计费；未确认前不会重发。", "Retrying chunks with unknown results may incur another charge; nothing is resent before you confirm.")
             detail_tone = "warn"
-            btn_primary = ("确认重试…", "warnOutline", True)
+            btn_primary = (tr("确认重试…", "Review retry…"), "warnOutline", True)
             btn_remove_visible = True
 
         self.status_label.setText(status)
@@ -719,7 +741,7 @@ class FileCard(QFrame):
         self._configure_button(self.btn_primary, *btn_primary)
         self._configure_button(self.btn_extra, *btn_extra)
         self._configure_button(self.btn_secondary, *btn_secondary)
-        self._configure_button(self.btn_remove, "移除", "ghost", btn_remove_visible)
+        self._configure_button(self.btn_remove, tr("移除", "Remove"), "ghost", btn_remove_visible)
         self.btn_primary.setEnabled(self.isEnabled())
         self.btn_extra.setEnabled(self.isEnabled())
         self.btn_secondary.setEnabled(self.isEnabled())
@@ -732,6 +754,7 @@ class Toast(QLabel):
 
     def __init__(self, parent: QWidget):
         super().__init__(parent)
+        self.setProperty("_fv_no_i18n", True)
         self.setObjectName("toast")
         self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)

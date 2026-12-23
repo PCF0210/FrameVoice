@@ -1,0 +1,58 @@
+name: Windows native extension
+
+on:
+  push:
+    paths:
+      - "native/**"
+      - "framevoice/native/**"
+      - "framevoice/core/media.py"
+      - "tools/build_native.py"
+      - "tools/verify_native.py"
+      - ".github/workflows/windows-native.yml"
+  pull_request:
+    paths:
+      - "native/**"
+      - "framevoice/native/**"
+      - "framevoice/core/media.py"
+      - "tools/build_native.py"
+      - "tools/verify_native.py"
+      - ".github/workflows/windows-native.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Native ${{ matrix.python-version }} / win_amd64
+    runs-on: windows-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          architecture: x64
+
+      - name: Build native extension with MSVC
+        run: python tools/build_native.py
+
+      - name: Verify .pyd, Python ABI and exports
+        run: python tools/verify_native.py
+
+      - name: Upload native artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: framevoice-native-py${{ matrix.python-version }}-win_amd64
+          path: |
+            framevoice/native/framevoice_native*.pyd
+            build/native/native-artifact.json
+          if-no-files-found: error
+          retention-days: 14

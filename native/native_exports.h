@@ -8,3 +8,5 @@ PyObject* fv_build_waveform_pyramid(PyObject* self, PyObject* args);
 PyObject* fv_render_waveform_rgba(PyObject* self, PyObject* args);
 PyObject* fv_quality_metrics_batch(PyObject* self, PyObject* args);
 PyObject* fv_get_waveform_builder_type(void);
+PyObject* fv_create_search_index_type(void);
+PyObject* fv_search_texts(PyObject* self, PyObject* args);

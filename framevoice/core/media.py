@@ -24,9 +24,16 @@ try:
 except Exception:  # pragma: no cover - 无 NumPy 时保留纯 Python 回退
     _np = None
 
+from ..native.version import NATIVE_VERSION as EXPECTED_NATIVE_VERSION
+
 try:
     from ..native import framevoice_native as _native
-except Exception:  # pragma: no cover - 未构建 C++ 扩展时自动回退
+    if (
+        str(_native.native_version()) != EXPECTED_NATIVE_VERSION
+        or int(_native.native_abi()) != int(sys.hexversion)
+    ):
+        _native = None
+except Exception:  # pragma: no cover - 未构建 / ABI 不匹配时自动回退
     _native = None
 
 

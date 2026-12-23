@@ -732,3 +732,277 @@ def test_video_clip_dialog_collects_cut_options(work_tmp, editor_qapp):
         assert "出点必须晚于入点" in bad.windowTitle()
     finally:
         bad.deleteLater()
+
+
+def test_editor_search_and_quality_filter_keep_source_row_mapping(work_tmp, editor_qapp):
+    cues = [
+        Cue(0, 500, "Alpha quick"),
+        Cue(600, 2600, "Beta 正常字幕内容"),
+        Cue(2700, 11700, "Gamma 很久的字幕内容"),
+    ]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=13000)
+    try:
+        dialog.search_edit.setText("gamma")
+        assert dialog.table.rowCount() == 1
+        assert dialog._table_model.source_row(0) == 2
+        assert dialog._table_model.view_row(2) == 0
+        assert dialog._table_model.view_row(0) == -1
+        assert "Gamma" in dialog.table.item(0, 3).text()
+        assert dialog._selected_rows() == []
+        assert "1 / 3" in dialog.filter_count_label.text()
+
+        # 虚拟视图行 0 实际对应源字幕 2；选中、编辑与预览定位都必须使用源下标。
+        dialog._select_row(2)
+        assert dialog._selected_index() == 2
+        dialog._on_table_cell_clicked(0, 1)
+        assert dialog._position_ms == 2700 and dialog._active_index == 2
+        dialog.text_edit.setPlainText("Gamma 修改后的文案")
+        assert dialog.cues[2].text == "Gamma 修改后的文案"
+        assert "修改后的文案" in dialog.table.item(0, 3).text()
+        dialog._undo()
+        assert dialog.cues[2].text == cues[2].text
+
+        # 区分大小写开关会重建索引，且仍保持 view -> source 映射。
+        dialog.case_sensitive_check.setChecked(True)
+        dialog.search_edit.setText("Gamma")
+        assert dialog.table.rowCount() == 1 and dialog._table_model.source_row(0) == 2
+        dialog.search_edit.setText("gamma")
+        assert dialog.table.rowCount() == 0
+        dialog.case_sensitive_check.setChecked(False)
+        assert dialog.table.rowCount() == 1
+        dialog._select_row(2)
+        assert dialog._selected_index() == 2
+
+        # 质量筛选：第 1 条过短、第 3 条过长；中间正常条目被过滤掉。
+        dialog.search_edit.clear()
+        warning_index = dialog.filter_combo.findData("warning")
+        dialog.filter_combo.setCurrentIndex(warning_index)
+        visible_sources = [dialog._table_model.source_row(i) for i in range(dialog.table.rowCount())]
+        assert visible_sources == [0, 2]
+        assert dialog._selected_rows() == [2]  # 仍可见的原选中行被保留
+
+        # 时间轴定位到被筛选隐藏的字幕时自动清除筛选并选中源行。
+        dialog.filter_combo.setCurrentIndex(dialog.filter_combo.findData("all"))
+        dialog.search_edit.setText("Beta")
+        assert dialog.table.rowCount() == 1 and dialog._table_model.source_row(0) == 1
+        dialog._on_timeline_cue_clicked(0)
+        assert dialog.search_edit.text() == "" and dialog.table.rowCount() == 3
+        assert dialog._selected_index() == 0 and dialog._view_row(0) == 0
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_cue_layer_pixmap_cache_reused_during_playback_and_rebuilt_on_edit(work_tmp, editor_qapp):
+    cues = [Cue(0, 1000, "第一条"), Cue(1500, 3000, "第二条"), Cue(3500, 5000, "第三条")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=8000)
+    try:
+        dialog.timeline.resize(520, 112)
+        QTest.qWait(20)
+        assert not dialog.timeline.grab().isNull()
+        cue_builds = dialog.timeline._cue_cache_builds
+        wave_builds = dialog.timeline._wave_cache_builds
+        assert cue_builds >= 1
+        # 移动播放头（包括跨入下一条字幕）只改变动态前景，不重建静态字幕层。
+        for position in (1200, 1800, 2400, 3600, 4400):
+            dialog.timeline.set_position(position)
+            assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._cue_cache_builds == cue_builds
+        assert dialog.timeline._wave_cache_builds == wave_builds
+
+        # 选中手柄变化才重建字幕层。
+        dialog._select_row(1)
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._cue_cache_builds == cue_builds + 1
+        selected_builds = dialog.timeline._cue_cache_builds
+
+        # 文本/时间变化会提升 cues revision，缓存必须失效以避免旧字幕残留。
+        dialog.text_edit.setPlainText("第二条修改")
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._cue_cache_builds == selected_builds + 1
+        edited_builds = dialog.timeline._cue_cache_builds
+
+        # 缩放改变可见视窗，需要重建。
+        dialog.timeline.zoom_by(2.0, anchor_ms=1500)
+        assert not dialog.timeline.grab().isNull()
+        assert dialog.timeline._cue_cache_builds == edited_builds + 1
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_translate_subtitles_is_undoable_and_never_shows_api_key(work_tmp, editor_qapp, monkeypatch):
+    from framevoice.core.subtitles import Cue as SubtitleCue
+    from framevoice.ui.subtitle_tools_dialog import TranslateOptions
+
+    cues = [Cue(0, 1800, "第一句"), Cue(2000, 3800, "第二句")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=5000)
+    calls = []
+
+    def fake_translate(source, **kwargs):
+        calls.append((list(source), kwargs))
+        translated = []
+        for c in source:
+            plain = c.text.splitlines()[0]
+            text = f"{plain}\n[EN] {plain}" if kwargs["mode"] == "bilingual" else f"[EN] {plain}"
+            translated.append(SubtitleCue(c.start_ms, c.end_ms, text))
+        return translated
+
+    monkeypatch.setattr("framevoice.ui.subtitle_editor.translate_cues", fake_translate)
+    secret = "sk-ui-secret-do-not-display-12345"
+    try:
+        count = dialog._translate_subtitles(
+            TranslateOptions(target_language="en", mode="bilingual", selected_only=False), api_key=secret,
+        )
+        assert count == 2
+        assert [c.text for c in dialog.cues] == ["第一句\n[EN] 第一句", "第二句\n[EN] 第二句"]
+        assert [(c.start_ms, c.end_ms) for c in dialog.cues] == [(0, 1800), (2000, 3800)]
+        assert secret not in dialog.status_label.text()
+        assert calls[0][1]["target_language"] == "en" and calls[0][1]["mode"] == "bilingual"
+        assert dialog._dirty and dialog._history.undo_count == 1
+
+        # 仅翻译选中行时只修改对应源字幕，并作为独立撤销步骤记录。
+        dialog._select_row(1)
+        count = dialog._translate_subtitles(
+            TranslateOptions(target_language="en", mode="replace", selected_only=True), api_key=secret,
+        )
+        assert count == 1 and len(calls) == 2 and len(calls[1][0]) == 1
+        assert dialog.cues[0].text == "第一句\n[EN] 第一句"
+        assert dialog.cues[1].text == "[EN] 第二句"
+        assert dialog._history.undo_count == 2
+        dialog._undo()
+        assert dialog.cues[1].text == "第二句\n[EN] 第二句"
+        dialog._undo()
+        assert [c.text for c in dialog.cues] == ["第一句", "第二句"]
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_editor_word_alignment_export_and_burn_wiring(work_tmp, editor_qapp, monkeypatch):
+    import json
+
+    from framevoice.core.subtitle_burn import BurnResult
+
+    cues = [Cue(0, 1200, "FrameVoice 帧语")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=3000)
+    try:
+        levels = tuple([-15.0] * 25 + [-58.0] + [-15.0] * 24)
+        dialog._energy_envelope = EnergyEnvelope(frame_ms=20, db=levels)
+        dialog._sync_actions()
+        assert dialog.btn_word_align.isEnabled()
+        aligned = work_tmp / "alignment.json"
+        assert dialog._export_word_alignment(aligned) is True
+        payload = json.loads(aligned.read_text(encoding="utf-8"))
+        assert payload["format"] == "framevoice-word-alignment-v1" and payload["approximate"] is True
+        assert payload["cues"][0]["words"][-1]["text"] == "语"
+        assert dialog._last_word_alignment_path == aligned
+
+        # 用模拟核心验证按钮可用状态、参数透传与成功状态；真实 FFmpeg 烧录另有集成测试。
+        assert dialog.media_path is not None
+        dialog.media_path.write_bytes(b"fake media placeholder")
+        dialog._is_video = True
+        dialog._video_duration_ms = 3000
+        dialog._sync_actions()
+        assert dialog.btn_burn.isEnabled()
+        captured = {}
+
+        def fake_burn(source, output, burn_cues, **kwargs):
+            captured.update(source=source, output=output, cues=list(burn_cues), kwargs=kwargs)
+            Path(output).write_bytes(b"rendered video")
+            return BurnResult(str(output), len(burn_cues), kwargs["style_id"])
+
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.burn_subtitles", fake_burn)
+        output = work_tmp / "burned.mp4"
+        assert dialog._burn_subtitles_to(output, style_id="cinema") is True
+        assert captured["cues"] == cues and captured["kwargs"]["style_id"] == "cinema"
+        assert output.is_file() and dialog.isEnabled()
+        assert "字幕烧录完成" in dialog.status_label.text()
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close()
+        dialog.deleteLater()
+        QTest.qWait(20)
+
+
+def test_subtitle_tool_dialogs_collect_options(work_tmp, editor_qapp):
+    from framevoice.ui.subtitle_tools_dialog import BurnSubtitleDialog, TranslateDialog
+
+    source = work_tmp / "movie.mp4"
+    burn = BurnSubtitleDialog(None, source)
+    try:
+        burn.path_edit.setText(str(source))
+        burn._confirm()
+        assert burn.options() is None and "不能覆盖源视频" in burn.error_label.text()
+        burn.path_edit.setText(str(work_tmp / "movie_burned"))
+        burn.style_combo.setCurrentIndex(burn.style_combo.findData("cinema"))
+        burn._confirm()
+        options = burn.options()
+        assert options is not None
+        assert options.style_id == "cinema" and options.output_path.suffix == ".mp4"
+    finally:
+        burn.deleteLater()
+
+    translate = TranslateDialog(None, has_selection=True)
+    try:
+        translate.language_combo.setCurrentIndex(translate.language_combo.findData("ja"))
+        translate.scope_combo.setCurrentIndex(translate.scope_combo.findData(True))
+        translate.bilingual_check.setChecked(True)
+        translate._confirm()
+        options = translate.options()
+        assert options is not None
+        assert (options.target_language, options.mode, options.selected_only) == ("ja", "bilingual", True)
+    finally:
+        translate.deleteLater()
+
+
+def test_editor_english_interface_and_dynamic_quality_messages(work_tmp, editor_qapp):
+    from framevoice.common.i18n import set_language
+
+    set_language("en")
+    cues = [Cue(0, 300, "Hi"), Cue(400, 1800, "Hello world")]
+    dialog = None
+    try:
+        dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=3000)
+        assert dialog.windowTitle() == "Subtitle editor · FrameVoice"
+        assert dialog.btn_add.text() == "+ New subtitle"
+        assert dialog.btn_undo.text() == "Undo"
+        assert dialog.btn_translate.text() == "Translate subtitles…"
+        assert dialog.btn_word_align.text() == "Word alignment…"
+        assert dialog.btn_burn.text() == "Burn subtitles…"
+        assert dialog.search_edit.placeholderText() == "Search subtitle text…"
+        assert [dialog.filter_combo.itemText(i) for i in range(dialog.filter_combo.count())] == [
+            "All subtitles", "With quality issues", "Errors only", "Warnings only",
+        ]
+        from PySide6.QtCore import Qt
+        headers = [dialog.table.model().headerData(i, Qt.Orientation.Horizontal) for i in range(5)]
+        assert headers == ["#", "Start", "End", "Subtitle text", "Check"]
+        assert dialog.status_label.text() == "Loaded 2 subtitles"
+        assert dialog.quality_label.text().startswith("Quality check:")
+        assert dialog.issue_label.text().startswith("Suggestion: Duration too short")
+        assert dialog.table.item(0, 4).toolTip().startswith("Duration too short")
+
+        # 动态校验/查找文案也切换为英文。
+        assert dialog._apply_time_edit(0, 1, "not-a-time") is False
+        assert dialog.status_label.text().startswith("Invalid time edit:")
+        assert "Time format must be HH:MM:SS,mmm" in dialog.status_label.text()
+        assert dialog._find_next("missing") is False
+        assert dialog.status_label.text() == "“missing” was not found"
+    finally:
+        set_language("zh-CN")
+        if dialog is not None:
+            dialog._saved_cues = tuple(dialog.cues)
+            dialog._dirty = False
+            dialog.close()
+            dialog.deleteLater()
+            QTest.qWait(20)

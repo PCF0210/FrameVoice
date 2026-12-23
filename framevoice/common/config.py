@@ -67,6 +67,7 @@ def _dir_is_writable(path: Path) -> bool:
 class AppSettings:
     output_mode: str = "source"  # source | custom
     output_dir: str = ""
+    ui_language: str = "zh-CN"  # zh-CN | en
     max_line_chars: int = 16
     save_txt: bool = True
     concurrency: int = constants.DEFAULT_CONCURRENCY
@@ -78,6 +79,8 @@ class AppSettings:
         out = AppSettings(**self.__dict__)
         mode = out.output_mode if isinstance(out.output_mode, str) else "source"
         out.output_mode = mode if mode in {"source", "custom"} else "source"
+        language = out.ui_language if isinstance(out.ui_language, str) else "zh-CN"
+        out.ui_language = language if language in {"zh-CN", "en"} else "zh-CN"
         try:
             out.max_line_chars = max(10, min(24, int(out.max_line_chars)))
         except (TypeError, ValueError):

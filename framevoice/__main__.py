@@ -18,7 +18,8 @@ from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from . import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN, APP_SLUG, __version__
-from .common.config import get_data_dir
+from .common.config import SettingsStore, get_data_dir
+from .common.i18n import set_language, tr
 from .common.paths import asset_path
 from .common.security import redact_text
 from .core.pipeline import cleanup_orphan_workdirs
@@ -194,8 +195,9 @@ def main(argv: list[str] | None = None) -> int:
         return _run_self_check(list(args))
     _set_windows_app_id()
     app = QApplication(args)
-    app.setApplicationName(APP_NAME)
-    app.setApplicationDisplayName(APP_DISPLAY_NAME)
+    set_language(SettingsStore().load().ui_language)
+    app.setApplicationName(tr(APP_NAME, APP_NAME_EN))
+    app.setApplicationDisplayName(tr(APP_DISPLAY_NAME, "FrameVoice · Video Subtitle Studio"))
     app.setOrganizationName(APP_NAME_EN)
     app.setApplicationVersion(__version__)
     apply_application_theme(app)
@@ -214,9 +216,9 @@ def main(argv: list[str] | None = None) -> int:
     lock.setStaleLockTime(0)
     if not lock.tryLock(100):
         box = QMessageBox()
-        box.setWindowTitle(f"{APP_NAME}已在运行")
+        box.setWindowTitle(tr("帧语已在运行", "FrameVoice is already running"))
         box.setIcon(QMessageBox.Icon.Information)
-        box.setText(f"{APP_NAME}已经打开了。请切换到已打开的窗口。")
+        box.setText(tr("帧语已经打开了。请切换到已打开的窗口。", "FrameVoice is already open. Please switch to the existing window."))
         box.setStandardButtons(QMessageBox.StandardButton.Ok)
         box.exec()
         return 0
@@ -243,11 +245,11 @@ def run() -> None:
         try:
             app = QApplication.instance() or QApplication(sys.argv)
             msg = QMessageBox()
-            msg.setWindowTitle(f"{APP_NAME}遇到问题")
+            msg.setWindowTitle(tr("帧语遇到问题", "FrameVoice encountered a problem"))
             msg.setIcon(QMessageBox.Icon.Critical)
-            msg.setText(f"{APP_NAME}遇到了一个未处理的问题，需要关闭。")
+            msg.setText(tr("帧语遇到了一个未处理的问题，需要关闭。", "FrameVoice encountered an unexpected error and needs to close."))
             if log_path is not None:
-                msg.setInformativeText(f"错误日志已写入：\n{log_path}")
+                msg.setInformativeText(tr("错误日志已写入：\n{path}", "An error log was written to:\n{path}", path=log_path))
             msg.exec()
         except Exception:
             pass

@@ -39,9 +39,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import APP_DISPLAY_NAME, APP_NAME, APP_NAME_EN
+from .. import APP_NAME_EN
 from ..common import constants
 from ..common.config import SettingsStore
+from ..common.i18n import get_language, normalize_language, retranslate_widget_tree, set_language, tr
 from ..common.recent_projects import RecentProject, RecentProjectStore
 from ..common.security import redact_text
 from ..core.asr import get_default_endpoint
@@ -152,7 +153,10 @@ class PipelineWorker(QThread):
             tools = resolve_tools()
             pipeline = TranscriptionPipeline(repo, tools, work_root=self._work_root)
         except Exception as exc:
-            msg = f"初始化识别服务失败：{redact_text(exc, limit=300)}"
+            msg = tr(
+                "初始化识别服务失败：{error}", "Could not initialize recognition service: {error}",
+                error=redact_text(exc, limit=300),
+            )
             for job in self._jobs:
                 self.message.emit(job["task_id"], "error", msg)
             self.all_done.emit()
@@ -212,6 +216,7 @@ class MainWindow(QMainWindow):
     ):
         super().__init__()
         self.store = store or SettingsStore()
+        set_language(self.store.load().ui_language)
         self.recent_store = recent_store or RecentProjectStore(self.store.path.parent / "recent_projects.json")
         self._work_root = str(work_root) if work_root is not None else None
         self._processing = False
@@ -242,12 +247,16 @@ class MainWindow(QMainWindow):
                 self.repo, self._repo_warning = open_checkpoints()
             except Exception as exc:
                 self.repo = None
-                self._repo_warning = f"无法打开任务记录：{exc}"
+                self._repo_warning = tr(
+                    "无法打开任务记录：{error}", "Could not open task history: {error}", error=exc,
+                )
         if self.repo is not None:
             try:
                 self.repo.recover_on_startup()
             except Exception as exc:
-                self._repo_warning = self._repo_warning or f"恢复未完成任务失败：{exc}"
+                self._repo_warning = self._repo_warning or tr(
+                    "恢复未完成任务失败：{error}", "Could not restore unfinished tasks: {error}", error=exc,
+                )
         self._build_ui()
         self._restore_tasks_from_repo()
         self._refresh_api_status()
@@ -262,13 +271,17 @@ class MainWindow(QMainWindow):
         else:
             self.resize(1220, 860)
         self.setMinimumSize(1000, 680)
-        self.setWindowTitle(APP_DISPLAY_NAME)
+        self.setWindowTitle(tr("帧语 · 视频字幕助手", "FrameVoice · Video Subtitle Studio"))
 
         if self._repo_warning:
             self._pending_toast = self._repo_warning
         if self.tasks:
             n = len(self.tasks)
-            self._pending_toast = f"发现 {n} 个未完成任务，已恢复到队列，可继续上次进度。"
+            self._pending_toast = tr(
+                "发现 {count} 个未完成任务，已恢复到队列，可继续上次进度。",
+                "Recovered {count} unfinished tasks to the queue; you can continue where you left off.",
+                count=n,
+            )
 
     # ------------------------------------------------------------------ UI
     def _build_ui(self) -> None:
@@ -287,6 +300,7 @@ class MainWindow(QMainWindow):
         root.addWidget(self._build_queue_panel(), 1)
         self._toast = Toast(root_widget)
         self._toast.reposition()
+        retranslate_widget_tree(root_widget)
 
     def _build_header(self) -> QHBoxLayout:
         header = QHBoxLayout()
@@ -295,7 +309,7 @@ class MainWindow(QMainWindow):
         header.addWidget(LogoMark(38), 0, Qt.AlignmentFlag.AlignVCenter)
         brand_col = QVBoxLayout()
         brand_col.setSpacing(-1)
-        title = QLabel(APP_NAME)
+        title = QLabel(tr("帧语", "FrameVoice"))
         title.setObjectName("brandTitle")
         caption = QLabel(f"{APP_NAME_EN.upper()} STUDIO")
         caption.setObjectName("brandCaption")
@@ -304,31 +318,31 @@ class MainWindow(QMainWindow):
         brand_col.addWidget(caption)
         header.addLayout(brand_col)
         header.addSpacing(5)
-        tag = QLabel("视频字幕助手")
+        tag = QLabel(tr("视频字幕助手", "Video Subtitle Studio"))
         tag.setObjectName("brandTag")
         header.addWidget(tag, 0, Qt.AlignmentFlag.AlignVCenter)
         self.maker_credit = QLabel("Made by PCF0210")
         self.maker_credit.setObjectName("makerCredit")
-        self.maker_credit.setToolTip("PCF0210 制造")
+        self.maker_credit.setToolTip(tr("PCF0210 制造", "Created by PCF0210"))
         header.addWidget(self.maker_credit, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addStretch(1)
-        self.api_pill = QPushButton("●  配置 API Key")
+        self.api_pill = QPushButton(tr("●  配置 API Key", "●  Set up API Key"))
         self.api_pill.setObjectName("apiPill")
         self.api_pill.setCursor(Qt.CursorShape.PointingHandCursor)
         self.api_pill.clicked.connect(self._open_settings)
         header.addWidget(self.api_pill, 0, Qt.AlignmentFlag.AlignVCenter)
-        self.recent_button = QPushButton("最近项目")
+        self.recent_button = QPushButton(tr("最近项目", "Recent projects"))
         self.recent_button.setProperty("class", "headerGhost")
         self.recent_button.setCursor(Qt.CursorShape.PointingHandCursor)
-        self.recent_button.setToolTip("重新打开最近编辑或生成的字幕项目")
+        self.recent_button.setToolTip(tr("重新打开最近编辑或生成的字幕项目", "Reopen recently edited or generated subtitle projects"))
         self.recent_button.clicked.connect(self._show_recent_menu)
         header.addWidget(self.recent_button)
-        self.guide_button = QPushButton("使用指南")
+        self.guide_button = QPushButton(tr("使用指南", "User guide"))
         self.guide_button.setProperty("class", "headerGhost")
         self.guide_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.guide_button.clicked.connect(self._open_guide)
         header.addWidget(self.guide_button)
-        self.settings_button = QPushButton("设置")
+        self.settings_button = QPushButton(tr("设置", "Settings"))
         self.settings_button.setProperty("class", "headerGhost")
         self.settings_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.settings_button.clicked.connect(self._open_settings)
@@ -339,9 +353,12 @@ class MainWindow(QMainWindow):
         hero = QVBoxLayout()
         hero.setContentsMargins(3, 0, 0, 0)
         hero.setSpacing(0)
-        title = QLabel("把视频里的声音，写成字幕。")
+        title = QLabel(tr("把视频里的声音，写成字幕。", "Turn the voice in your videos into subtitles."))
         title.setObjectName("heroTitle")
-        sub = QLabel("导入视频，DeepSeek 自动识别语音。智能分片与时间轴，让每句话都有迹可循。")
+        sub = QLabel(tr(
+            "导入视频，DeepSeek 自动识别语音。智能分片与时间轴，让每句话都有迹可循。",
+            "Import a video and let DeepSeek recognize speech. Smart chunking and timelines keep every sentence traceable.",
+        ))
         sub.setObjectName("heroSub")
         hero.addWidget(title)
         hero.addWidget(sub)
@@ -378,22 +395,22 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(4)
-        title = QLabel("输出设置")
+        title = QLabel(tr("输出设置", "Output settings"))
         title.setObjectName("cardLabel")
         header.addWidget(title)
         header.addStretch(1)
-        local = QLabel("本地记住偏好")
+        local = QLabel(tr("本地记住偏好", "Preferences saved locally"))
         local.setObjectName("fieldHint")
         header.addWidget(local, 0, Qt.AlignmentFlag.AlignVCenter)
         lay.addLayout(header)
 
-        save_label = QLabel("保存位置")
+        save_label = QLabel(tr("保存位置", "Save to"))
         save_label.setObjectName("fieldLabel")
         lay.addWidget(save_label)
         mode = settings.output_mode if (settings.output_mode == "custom" and settings.output_dir) else "source"
         self._output_mode = mode
         self.output_segmented = SegmentedControl(
-            [("source", "原视频目录"), ("custom", "指定目录")], current=mode
+            [("source", tr("原视频目录", "Source folder")), ("custom", tr("指定目录", "Custom folder"))], current=mode
         )
         self.output_segmented.changed.connect(self._on_output_mode_changed)
         lay.addWidget(self.output_segmented)
@@ -403,27 +420,30 @@ class MainWindow(QMainWindow):
 
         width_row = QHBoxLayout()
         width_row.setSpacing(6)
-        width_label = QLabel("每行字数")
+        width_label = QLabel(tr("每行字数", "Characters per line"))
         width_label.setObjectName("fieldLabel")
-        width_label.setToolTip("按显示宽度计算：中文约 1 字宽，英文约 0.55 字宽；每条字幕最多两行。")
-        width_hint = QLabel("每条最多两行")
+        width_label.setToolTip(tr(
+            "按显示宽度计算：中文约 1 字宽，英文约 0.55 字宽；每条字幕最多两行。",
+            "Measured by display width: about 1 unit per Chinese character and 0.55 per Latin character; up to two lines per subtitle.",
+        ))
+        width_hint = QLabel(tr("每条最多两行", "Up to 2 lines each"))
         width_hint.setObjectName("fieldHint")
         width_row.addWidget(width_label)
         width_row.addWidget(width_hint)
         width_row.addStretch(1)
         self.width_stepper = Stepper(settings.max_line_chars, 10, 24)
-        self.width_stepper.setToolTip("每行字数（10–24）")
+        self.width_stepper.setToolTip(tr("每行字数（10–24）", "Characters per line (10–24)"))
         self.width_stepper.valueChanged.connect(self._on_width_changed)
         width_row.addWidget(self.width_stepper)
         lay.addLayout(width_row)
 
         txt_row = QHBoxLayout()
-        txt_label = QLabel("同时导出纯文本稿")
+        txt_label = QLabel(tr("同时导出纯文本稿", "Also export plain-text transcript"))
         txt_label.setObjectName("fieldLabel")
         txt_row.addWidget(txt_label)
         txt_row.addStretch(1)
         self.txt_toggle = ToggleSwitch(settings.save_txt)
-        self.txt_toggle.setToolTip("同时生成与视频同名的 .txt 文稿")
+        self.txt_toggle.setToolTip(tr("同时生成与视频同名的 .txt 文稿", "Also create a .txt transcript with the same base name as the video"))
         self.txt_toggle.toggled.connect(self._on_txt_toggled)
         txt_row.addWidget(self.txt_toggle)
         lay.addLayout(txt_row)
@@ -433,7 +453,10 @@ class MainWindow(QMainWindow):
         privacy_row.setSpacing(6)
         dot = QLabel("●")
         dot.setObjectName("privacyDot")
-        privacy = QLabel("仅音频片段发送给 DeepSeek · 语种自动检测 21 种")
+        privacy = QLabel(tr(
+            "仅音频片段发送给 DeepSeek · 语种自动检测 21 种",
+            "Only audio chunks go to DeepSeek · Automatic detection for 21 languages",
+        ))
         privacy.setObjectName("privacyLine")
         privacy.setWordWrap(True)
         privacy_row.addWidget(dot, 0, Qt.AlignmentFlag.AlignTop)
@@ -453,7 +476,7 @@ class MainWindow(QMainWindow):
 
         header = QHBoxLayout()
         header.setSpacing(8)
-        title = QLabel("任务队列")
+        title = QLabel(tr("任务队列", "Task queue"))
         title.setObjectName("sectionTitle")
         header.addWidget(title)
         self.count_badge = QLabel("0")
@@ -462,7 +485,7 @@ class MainWindow(QMainWindow):
         self.count_badge.setMinimumWidth(24)
         header.addWidget(self.count_badge, 0, Qt.AlignmentFlag.AlignVCenter)
         header.addStretch(1)
-        self.clear_button = QPushButton("清空列表")
+        self.clear_button = QPushButton(tr("清空列表", "Clear list"))
         self.clear_button.setProperty("class", "ghost")
         self.clear_button.setCursor(Qt.CursorShape.PointingHandCursor)
         self.clear_button.clicked.connect(self._clear_queue)
@@ -491,9 +514,12 @@ class MainWindow(QMainWindow):
         footer.setSpacing(10)
         self.summary_label = QLabel()
         self.summary_label.setObjectName("summaryLabel")
-        self.summary_label.setToolTip(constants.PRICE_NOTE)
+        self.summary_label.setToolTip(tr(
+            constants.PRICE_NOTE,
+            "Estimated at DeepSeek's official list price of ¥0.78/hour; limited-time discounts and the final bill are determined by DeepSeek.",
+        ))
         footer.addWidget(self.summary_label, 1, Qt.AlignmentFlag.AlignVCenter)
-        self.start_button = QPushButton("开始识别")
+        self.start_button = QPushButton(tr("开始识别", "Start recognition"))
         self.start_button.setProperty("class", "primary")
         self.start_button.setProperty("mode", "")
         self.start_button.setCursor(Qt.CursorShape.PointingHandCursor)
@@ -512,9 +538,9 @@ class MainWindow(QMainWindow):
         row.setContentsMargins(0, 0, 0, 0)
         row.setSpacing(12)
         features = [
-            ("01", "在停顿处切分", "静音检测找到换气位置，在安静处下刀。"),
-            ("02", "开口就是语种", "无需选语言：中文、粤语、英语、日语、韩语等自动检测。"),
-            ("03", "中断也能接着做", "每个片段即时记账；继续时只补未完成的部分。"),
+            ("01", tr("在停顿处切分", "Cut at pauses"), tr("静音检测找到换气位置，在安静处下刀。", "Silence detection finds breath pauses so chunks split where it is quiet.")),
+            ("02", tr("开口就是语种", "Language detected automatically"), tr("无需选语言：中文、粤语、英语、日语、韩语等自动检测。", "No language selector needed: Chinese, Cantonese, English, Japanese, Korean and more are detected automatically.")),
+            ("03", tr("中断也能接着做", "Resume after interruptions"), tr("每个片段即时记账；继续时只补未完成的部分。", "Every chunk is checkpointed immediately; resuming only processes what remains.")),
         ]
         for idx, title, desc in features:
             frame = QFrame()
@@ -537,7 +563,7 @@ class MainWindow(QMainWindow):
             row.addWidget(frame, 1)
         outer.addLayout(row)
         outer.addStretch(1)
-        hint = QLabel("还没有待处理的视频 · 拖入或选择文件，进度会显示在这里")
+        hint = QLabel(tr("还没有待处理的视频 · 拖入或选择文件，进度会显示在这里", "No videos queued yet · Drop or choose files and progress will appear here"))
         hint.setObjectName("emptyQueueLabel")
         hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
         outer.addWidget(hint, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -553,14 +579,14 @@ class MainWindow(QMainWindow):
         try:
             self.store.save(settings)
         except OSError as exc:
-            self._show_toast(f"设置未能保存：{exc}")
+            self._show_toast(tr("设置未能保存：{error}", "Could not save settings: {error}", error=exc))
 
     def _update_output_path_label(self) -> None:
         settings = self.store.load()
         if settings.output_mode == "custom" and settings.output_dir:
-            self.output_path_label.setFullText("保存到：" + settings.output_dir)
+            self.output_path_label.setFullText(tr("保存到：{path}", "Save to: {path}", path=settings.output_dir))
         else:
-            self.output_path_label.setFullText("保存到：每个视频所在的文件夹")
+            self.output_path_label.setFullText(tr("保存到：每个视频所在的文件夹", "Save to: each video's folder"))
 
     def _on_output_mode_changed(self, mode: str) -> None:
         settings = self.store.load()
@@ -569,7 +595,7 @@ class MainWindow(QMainWindow):
             directory = settings.output_dir
             if not directory or not Path(directory).is_dir():
                 start_dir = directory or settings.last_open_dir or str(Path.home())
-                directory = QFileDialog.getExistingDirectory(self, "选择字幕保存目录", start_dir)
+                directory = QFileDialog.getExistingDirectory(self, tr("选择字幕保存目录", "Choose subtitle output folder"), start_dir)
                 if not directory:
                     self.output_segmented.set_current(previous, emit=False)
                     return
@@ -589,22 +615,52 @@ class MainWindow(QMainWindow):
     def _refresh_api_status(self) -> None:
         key, source = self.store.get_api_key()
         if key:
-            self.api_pill.setText("●  API 已就绪")
+            self.api_pill.setText(tr("●  API 已就绪", "●  API ready"))
             self.api_pill.setProperty("tone", "ok")
-            source_text = "环境变量 DEEPSEEK_API_KEY" if source == "environment" else "本机 DPAPI 加密保存"
-            self.api_pill.setToolTip(f"DeepSeek API Key 已配置（来源：{source_text}）。点击打开设置。")
+            source_text = (
+                tr("环境变量 DEEPSEEK_API_KEY", "DEEPSEEK_API_KEY environment variable")
+                if source == "environment" else tr("本机 DPAPI 加密保存", "Locally saved with DPAPI encryption")
+            )
+            self.api_pill.setToolTip(tr(
+                "DeepSeek API Key 已配置（来源：{source}）。点击打开设置。",
+                "DeepSeek API Key is configured (source: {source}). Click to open settings.",
+                source=source_text,
+            ))
         else:
-            self.api_pill.setText("●  配置 API Key")
+            self.api_pill.setText(tr("●  配置 API Key", "●  Set up API Key"))
             self.api_pill.setProperty("tone", "warn")
-            self.api_pill.setToolTip("还没有配置 DeepSeek API Key。点击打开设置，密钥只保存在本机。")
+            self.api_pill.setToolTip(tr(
+                "还没有配置 DeepSeek API Key。点击打开设置，密钥只保存在本机。",
+                "No DeepSeek API Key configured yet. Click to open settings; the key stays on this computer.",
+            ))
         repolish(self.api_pill)
 
     def _open_settings(self) -> None:
         dialog = SettingsDialog(self, self.store)
         if dialog.exec() == QDialog.DialogCode.Accepted:
-            self._refresh_api_status()
+            language = normalize_language(self.store.load().ui_language)
+            if language != get_language():
+                self._apply_language(language)
+            else:
+                self._refresh_api_status()
             key, _source = self.store.get_api_key()
-            self._show_toast("设置已保存" if key else "设置已保存，但还没有配置 API Key")
+            self._show_toast(
+                tr("设置已保存", "Settings saved")
+                if key else tr("设置已保存，但还没有配置 API Key", "Settings saved, but no API key is configured yet")
+            )
+
+    def _apply_language(self, language: str) -> None:
+        """即时重绘现有窗口和任务卡，保留队列、检查点和处理线程。"""
+        set_language(language)
+        retranslate_widget_tree(self)
+        self.setWindowTitle(tr("帧语 · 视频字幕助手", "FrameVoice · Video Subtitle Studio"))
+        self._refresh_api_status()
+        self._update_output_path_label()
+        for task in self.tasks:
+            card = self.cards.get(task.task_id)
+            if card is not None:
+                card.update_from_task(task)
+        self._refresh_queue_ui()
 
     def _open_guide(self) -> None:
         GuideDialog(self).exec()
@@ -629,13 +685,19 @@ class MainWindow(QMainWindow):
             else:
                 self.recent_store.remove(project.srt_path)
         if not alive:
-            empty = menu.addAction("暂无最近项目")
+            empty = menu.addAction(tr("暂无最近项目", "No recent projects"))
             empty.setEnabled(False)
         else:
             for project in alive:
-                tag = "手动" if project.mode == "manual" else "识别"
-                action = menu.addAction(f"[{tag}] {project.name} · {project.cue_count} 条字幕")
-                action.setToolTip(f"{project.srt_path}\n更新时间：{project.updated_at}")
+                tag = tr("手动", "Manual") if project.mode == "manual" else tr("识别", "Recognized")
+                action = menu.addAction(tr(
+                    "[{mode}] {name} · {count} 条字幕", "[{mode}] {name} · {count} subtitles",
+                    mode=tag, name=project.name, count=project.cue_count,
+                ))
+                action.setToolTip(tr(
+                    "{path}\n更新时间：{updated}", "{path}\nUpdated: {updated}",
+                    path=project.srt_path, updated=project.updated_at,
+                ))
                 action.triggered.connect(lambda checked=False, p=project: self._open_recent_project(p))
         menu.exec(self.recent_button.mapToGlobal(QPoint(0, self.recent_button.height())))
 
@@ -643,7 +705,7 @@ class MainWindow(QMainWindow):
         srt = Path(project.srt_path)
         if not srt.is_file():
             self.recent_store.remove(project.srt_path)
-            self._show_toast("该项目对应的字幕文件已不存在")
+            self._show_toast(tr("该项目对应的字幕文件已不存在", "The subtitle file for this project no longer exists"))
             return
         existing = next(
             (t for t in self.tasks if t.outcome is not None and t.outcome.srt_path == str(srt)),
@@ -686,9 +748,12 @@ class MainWindow(QMainWindow):
         except MediaError as exc:
             self._tools_error = str(exc)
             show_warning(
-                self, "缺少 FFmpeg",
-                f"{self._tools_error}\n\n请安装 FFmpeg（包含 ffprobe）并重新打开{APP_NAME}；"
-                "或设置环境变量 FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE 指向程序位置。",
+                self, tr("缺少 FFmpeg", "FFmpeg not found"),
+                tr(
+                    "{error}\n\n请安装 FFmpeg（包含 ffprobe）并重新打开{app}；或设置环境变量 FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE 指向程序位置。",
+                    "{error}\n\nPlease install FFmpeg (including ffprobe) and reopen {app}; or set FRAMEVOICE_FFMPEG / FRAMEVOICE_FFPROBE to the program paths.",
+                    error=self._tools_error, app=tr("帧语", "FrameVoice"),
+                ),
             )
             return False
 
@@ -698,7 +763,12 @@ class MainWindow(QMainWindow):
         settings = self.store.load()
         start_dir = settings.last_open_dir or str(Path.home())
         paths, _ = QFileDialog.getOpenFileNames(
-            self, "选择视频或音频", start_dir, constants.FILE_DIALOG_FILTER
+            self, tr("选择视频或音频", "Choose video or audio files"), start_dir,
+            tr(
+                "视频 / 音频 ({patterns});;所有文件 (*)",
+                "Video / Audio ({patterns});;All files (*)",
+                patterns=" ".join("*" + e for e in sorted(constants.SUPPORTED_EXTENSIONS)),
+            ),
         )
         if not paths:
             return
@@ -711,7 +781,10 @@ class MainWindow(QMainWindow):
         if not self._ensure_tools():
             return
         if self.repo is None:
-            show_warning(self, "任务库不可用", self._repo_warning or "无法打开本机任务记录，不能开始识别。")
+            show_warning(
+                self, tr("任务库不可用", "Task history unavailable"),
+                self._repo_warning or tr("无法打开本机任务记录，不能开始识别。", "Local task history could not be opened, so recognition cannot start."),
+            )
             return
         existing = {os.path.normcase(os.path.normpath(t.path)) for t in self.tasks}
         added = 0
@@ -720,11 +793,11 @@ class MainWindow(QMainWindow):
         for raw in paths:
             p = Path(raw)
             if not p.is_file():
-                errors.append(f"{p.name}：文件不存在")
+                errors.append(tr("{name}：文件不存在", "{name}: file does not exist", name=p.name))
                 continue
             ext = p.suffix.lower()
             if ext not in constants.SUPPORTED_EXTENSIONS:
-                errors.append(f"{p.name}：不支持的文件格式")
+                errors.append(tr("{name}：不支持的文件格式", "{name}: unsupported file format", name=p.name))
                 continue
             try:
                 resolved = str(p.resolve())
@@ -737,7 +810,7 @@ class MainWindow(QMainWindow):
             try:
                 info = probe_media(resolved, self.tools)
             except MediaError as exc:
-                errors.append(f"{p.name}：{exc}")
+                errors.append(tr("{name}：{error}", "{name}: {error}", name=p.name, error=exc))
                 continue
             existing.add(key)
             task = UiTask(
@@ -749,17 +822,21 @@ class MainWindow(QMainWindow):
             self._attach_card(task)
             added += 1
         if errors:
-            text = "以下文件没有加入队列：\n\n" + "\n".join(errors[:8])
+            text = tr("以下文件没有加入队列：\n\n", "The following files were not added to the queue:\n\n") + "\n".join(errors[:8])
             if len(errors) > 8:
-                text += f"\n…还有 {len(errors) - 8} 个"
-            show_warning(self, "部分文件无法添加", text)
+                text += tr("\n…还有 {count} 个", "\n…and {count} more", count=len(errors) - 8)
+            show_warning(self, tr("部分文件无法添加", "Some files could not be added"), text)
         self._refresh_queue_ui()
         if added and duplicates:
-            self._show_toast(f"已添加 {added} 个文件，跳过 {duplicates} 个重复项")
+            self._show_toast(tr(
+                "已添加 {added} 个文件，跳过 {duplicates} 个重复项",
+                "Added {added} files and skipped {duplicates} duplicates",
+                added=added, duplicates=duplicates,
+            ))
         elif added:
-            self._show_toast(f"已添加 {added} 个文件")
+            self._show_toast(tr("已添加 {count} 个文件", "Added {count} files", count=added))
         elif duplicates and not errors:
-            self._show_toast("这些文件已经在队列里了")
+            self._show_toast(tr("这些文件已经在队列里了", "These files are already in the queue"))
 
     def _attach_card(self, task: UiTask) -> FileCard:
         card = FileCard(task)
@@ -785,7 +862,7 @@ class MainWindow(QMainWindow):
         try:
             jobs = self.repo.list_unfinished_jobs()
         except CheckpointError as exc:
-            self._repo_warning = f"读取未完成任务失败：{exc}"
+            self._repo_warning = tr("读取未完成任务失败：{error}", "Could not read unfinished tasks: {error}", error=exc)
             return
         for job in jobs:
             if job.status == "done":
@@ -794,7 +871,7 @@ class MainWindow(QMainWindow):
                 chunks = self.repo.load_chunks(job.id)
                 artifacts = self.repo.load_artifacts(job.id)
             except CheckpointError as exc:
-                self._repo_warning = f"读取任务检查点失败：{exc}"
+                self._repo_warning = tr("读取任务检查点失败：{error}", "Could not read task checkpoints: {error}", error=exc)
                 continue
             counts = {s: sum(1 for c in chunks if c.status == s) for s in ("pending", "in_flight", "done", "uncertain")}
             state = job.status if job.status in {"waiting", "paused", "failed", "partial", "needs_confirmation"} else "paused"
@@ -802,9 +879,12 @@ class MainWindow(QMainWindow):
             srt = by_kind.get("srt")
             txt = by_kind.get("txt")
             uncertain = tuple(c.idx for c in chunks if c.status == "uncertain")
-            error = job.last_error or ("有片段结果不确定，需要你确认是否重试。" if state == "needs_confirmation" else "")
+            error = job.last_error or (
+                tr("有片段结果不确定，需要你确认是否重试。", "Some chunks have unknown results and need your confirmation before retrying.")
+                if state == "needs_confirmation" else ""
+            )
             if state == "partial" and not error:
-                error = "字幕已保存，但纯文本稿导出失败，可重试导出文本。"
+                error = tr("字幕已保存，但纯文本稿导出失败，可重试导出文本。", "Subtitles were saved, but plain-text export failed. You can retry exporting the text.")
             outcome = PipelineOutcome(
                 job_id=job.id, status=state,
                 srt_path=srt.planned_path if srt is not None and srt.state == "done" else None,
@@ -828,14 +908,14 @@ class MainWindow(QMainWindow):
     def _queue_summary(self) -> str:
         n = len(self.tasks)
         if not n:
-            return "把视频拖进来，字幕会出现在这里。"
+            return tr("把视频拖进来，字幕会出现在这里。", "Drop a video here and its subtitles will appear.")
         total_ms = sum(t.duration_ms or 0 for t in self.tasks)
-        parts = [f"{n} 个文件"]
+        parts = [tr("1 个文件", "1 file") if n == 1 else tr("{count} 个文件", "{count} files", count=n)]
         if total_ms > 0:
-            parts.append(f"总时长 {format_duration_ms(total_ms)}")
+            parts.append(tr("总时长 {duration}", "Total duration {duration}", duration=format_duration_ms(total_ms)))
             cost = total_ms / 3_600_000.0 * constants.PRICE_PER_HOUR_YUAN
-            cost_text = "< ¥0.01" if cost < 0.005 else f"约 ¥{cost:.2f}"
-            parts.append(f"接口费预估 {cost_text}")
+            cost_text = "< ¥0.01" if cost < 0.005 else tr("约 ¥{cost:.2f}", "about ¥{cost:.2f}", cost=cost)
+            parts.append(tr("接口费预估 {cost}", "Estimated API cost {cost}", cost=cost_text))
         return "  ·  ".join(parts)
 
     def _set_start_button(self, text: str, *, enabled: bool, mode: str = "") -> None:
@@ -850,26 +930,29 @@ class MainWindow(QMainWindow):
         self.queue_stack.setCurrentIndex(1 if n else 0)
         self.clear_button.setVisible(n > 0 and not self._processing)
         self.summary_label.setText(self._queue_summary())
-        self.summary_label.setToolTip(constants.PRICE_NOTE)
+        self.summary_label.setToolTip(tr(
+            constants.PRICE_NOTE,
+            "Estimated at DeepSeek's official list price of ¥0.78/hour; limited-time discounts and the final bill are determined by DeepSeek.",
+        ))
         self.start_button.setVisible(n > 0)
         if self._processing:
             if self._stopping:
-                self._set_start_button("正在停止…", enabled=False, mode="stop")
+                self._set_start_button(tr("正在停止…", "Stopping…"), enabled=False, mode="stop")
             else:
-                self._set_start_button("停止识别", enabled=True, mode="stop")
+                self._set_start_button(tr("停止识别", "Stop recognition"), enabled=True, mode="stop")
             return
         allowed = {"waiting", "paused", "partial", "failed"}
         actionable = [t for t in self.tasks if t.state in allowed]
         waiting = [t for t in actionable if t.state == "waiting"]
         if actionable:
-            label = "开始识别" if waiting else "继续识别"
+            label = tr("开始识别", "Start recognition") if waiting else tr("继续识别", "Resume recognition")
             self._set_start_button(label, enabled=True)
         elif any(t.state == "needs_confirmation" for t in self.tasks):
-            self._set_start_button("等待确认", enabled=False)
+            self._set_start_button(tr("等待确认", "Waiting for confirmation"), enabled=False)
         elif any(t.state == "done" for t in self.tasks):
-            self._set_start_button("已全部完成", enabled=False)
+            self._set_start_button(tr("已全部完成", "All done"), enabled=False)
         else:
-            self._set_start_button("开始识别", enabled=False)
+            self._set_start_button(tr("开始识别", "Start recognition"), enabled=False)
 
     def _new_task_card_state(self, task: UiTask) -> None:
         card = self.cards.get(task.task_id)
@@ -894,23 +977,26 @@ class MainWindow(QMainWindow):
         if self._processing:
             return
         if self.repo is None:
-            show_warning(self, "任务库不可用", self._repo_warning or "无法打开本机任务记录。")
+            show_warning(
+                self, tr("任务库不可用", "Task history unavailable"),
+                self._repo_warning or tr("无法打开本机任务记录。", "Local task history could not be opened."),
+            )
             return
         if not self._ensure_tools():
             return
         candidates = self._candidate_tasks(task_ids)
         if not candidates:
             if any(t.state == "needs_confirmation" for t in self.tasks):
-                self._show_toast("有任务需要先确认是否重试未知片段")
+                self._show_toast(tr("有任务需要先确认是否重试未知片段", "A task needs confirmation before unknown chunks can be retried"))
             else:
-                self._show_toast("没有待处理的任务")
+                self._show_toast(tr("没有待处理的任务", "No tasks to process"))
             return
         api_key, _source = self.store.get_api_key()
         if not api_key:
             self._open_settings()
             api_key, _source = self.store.get_api_key()
             if not api_key:
-                self._show_toast("还差一步：请先配置 DeepSeek API Key")
+                self._show_toast(tr("还差一步：请先配置 DeepSeek API Key", "One more step: configure a DeepSeek API Key first"))
                 return
         settings = self.store.load()
         out_dir = settings.output_dir if (settings.output_mode == "custom" and settings.output_dir) else None
@@ -948,7 +1034,7 @@ class MainWindow(QMainWindow):
             self._processing = False
             for task in candidates:
                 task.state = "failed"
-                task.error = f"无法启动识别：{exc}"
+                task.error = tr("无法启动识别：{error}", "Could not start recognition: {error}", error=exc)
                 self._new_task_card_state(task)
             self._refresh_queue_ui()
             return
@@ -981,7 +1067,7 @@ class MainWindow(QMainWindow):
         if cancel_event is not None:
             cancel_event.set()
         self._refresh_queue_ui()
-        self._show_toast("正在停止：当前已发出的请求结束后保存进度", 3600)
+        self._show_toast(tr("正在停止：当前已发出的请求结束后保存进度", "Stopping: progress will be saved after the current request finishes"), 3600)
 
     def _on_worker_message(self, task_id: str, kind: str, payload: Any) -> None:
         task = self._task(task_id)
@@ -1098,20 +1184,20 @@ class MainWindow(QMainWindow):
             QTimer.singleShot(0, self.close)
             return
         if was_stopping:
-            self._show_toast("已停止识别，进度已保存，可随时继续")
+            self._show_toast(tr("已停止识别，进度已保存，可随时继续", "Recognition stopped and progress saved; you can resume at any time"))
             return
         counts = {s: sum(1 for t in self.tasks if t.state == s) for s in ("done", "partial", "failed", "needs_confirmation")}
         parts: list[str] = []
         if counts["done"]:
-            parts.append(f"{counts['done']} 个文件已生成字幕")
+            parts.append(tr("{count} 个文件已生成字幕", "{count} files produced subtitles", count=counts["done"]))
         if counts["partial"]:
-            parts.append(f"{counts['partial']} 个文件部分完成，字幕已保存，可重试导出文本")
+            parts.append(tr("{count} 个文件部分完成，字幕已保存，可重试导出文本", "{count} files partially completed; subtitles were saved and text export can be retried", count=counts["partial"]))
         if counts["failed"]:
-            parts.append(f"{counts['failed']} 个文件识别失败")
+            parts.append(tr("{count} 个文件识别失败", "{count} files failed recognition", count=counts["failed"]))
         if counts["needs_confirmation"]:
-            parts.append(f"{counts['needs_confirmation']} 个文件需要确认后才继续")
+            parts.append(tr("{count} 个文件需要确认后才继续", "{count} files need confirmation before continuing", count=counts["needs_confirmation"]))
         if parts:
-            self._show_toast("；".join(parts), 4200)
+            self._show_toast(tr("；", "; ").join(parts), 4200)
 
     # ------------------------------------------------------------ card actions
     def _on_card_action(self, task_id: str, action: str) -> None:
@@ -1138,18 +1224,22 @@ class MainWindow(QMainWindow):
             return
         if task.job_id is not None and task.state != "done":
             if task.completed_chunks > 0:
-                msg = (
-                    f"「{task.name}」已识别 {task.completed_chunks} 个片段。\n"
-                    "移除任务会删除这些片段的检查点，移除后不能恢复。\n\n确定移除吗？"
+                msg = tr(
+                    "「{name}」已识别 {count} 个片段。\n移除任务会删除这些片段的检查点，移除后不能恢复。\n\n确定移除吗？",
+                    "“{name}” has already processed {count} chunks.\nRemoving the task deletes their checkpoints and cannot be undone.\n\nRemove it?",
+                    name=task.name, count=task.completed_chunks,
                 )
             else:
-                msg = f"「{task.name}」在本机有未完成任务记录。确定移除吗？"
-            if not ask_confirm(self, "移除任务", msg, confirm_text="移除", cancel_text="保留"):
+                msg = tr("「{name}」在本机有未完成任务记录。确定移除吗？", "“{name}” has an unfinished local task record. Remove it?", name=task.name)
+            if not ask_confirm(
+                self, tr("移除任务", "Remove task"), msg,
+                confirm_text=tr("移除", "Remove"), cancel_text=tr("保留", "Keep"),
+            ):
                 return
             try:
                 self.repo.delete_job(task.job_id)
             except CheckpointError as exc:
-                show_warning(self, "移除失败", f"无法删除任务检查点：{exc}")
+                show_warning(self, tr("移除失败", "Remove failed"), tr("无法删除任务检查点：{error}", "Could not delete task checkpoints: {error}", error=exc))
                 return
         self.tasks = [t for t in self.tasks if t.task_id != task.task_id]
         self._remove_card(task.task_id)
@@ -1160,20 +1250,24 @@ class MainWindow(QMainWindow):
             return
         has_checkpoints = any(t.job_id is not None and t.state != "done" for t in self.tasks)
         if has_checkpoints:
-            msg = (
-                f"将移除全部 {len(self.tasks)} 个任务，并删除未完成任务在本机的识别检查点；"
-                "已经保存的字幕文件不会受到影响。\n\n确定清空吗？"
+            msg = tr(
+                "将移除全部 {count} 个任务，并删除未完成任务在本机的识别检查点；已经保存的字幕文件不会受到影响。\n\n确定清空吗？",
+                "All {count} tasks will be removed and checkpoints for unfinished tasks will be deleted. Saved subtitle files are not affected.\n\nClear the list?",
+                count=len(self.tasks),
             )
         else:
-            msg = f"从列表移除全部 {len(self.tasks)} 个任务？已保存的字幕文件不会受到影响。"
-        if not ask_confirm(self, "清空列表", msg, confirm_text="清空", cancel_text="取消"):
+            msg = tr("从列表移除全部 {count} 个任务？已保存的字幕文件不会受到影响。", "Remove all {count} tasks from the list? Saved subtitle files are not affected.", count=len(self.tasks))
+        if not ask_confirm(
+            self, tr("清空列表", "Clear list"), msg,
+            confirm_text=tr("清空", "Clear"), cancel_text=tr("取消", "Cancel"),
+        ):
             return
         for task in list(self.tasks):
             if task.job_id is not None and task.state != "done":
                 try:
                     self.repo.delete_job(task.job_id)
                 except CheckpointError as exc:
-                    show_warning(self, "清空未完成", f"有任务检查点未能删除：{exc}")
+                    show_warning(self, tr("清空未完成", "Clear incomplete"), tr("有任务检查点未能删除：{error}", "Some task checkpoints could not be deleted: {error}", error=exc))
                     break
             self._remove_card(task.task_id)
             self.tasks = [t for t in self.tasks if t.task_id != task.task_id]
@@ -1185,31 +1279,33 @@ class MainWindow(QMainWindow):
         try:
             chunks = self.repo.load_chunks(task.job_id)
         except CheckpointError as exc:
-            show_warning(self, "确认失败", str(exc))
+            show_warning(self, tr("确认失败", "Confirmation failed"), str(exc))
             return
         uncertain = [c for c in chunks if c.status == "uncertain"]
         seconds = sum(max(0, c.end_ms - c.start_ms) for c in uncertain) / 1000.0
         estimate = seconds / 3600.0 * constants.PRICE_PER_HOUR_YUAN
-        estimate_text = f"约 ¥{estimate:.2f}" if estimate >= 0.005 else "不足 ¥0.01"
-        msg = (
-            f"「{task.name}」有 {len(uncertain)} 个片段结果未知（共约 {seconds:.1f} 秒音频）。\n\n"
-            "上次请求已发出但没有保存到结果，服务端可能已受理并计费。\n"
-            f"重试会重新发送这 {len(uncertain)} 个片段，可能再次产生 {estimate_text} 的费用"
-            "（按刊例价估算，最终以 DeepSeek 账单为准）。\n\n"
-            "确认重试这些未知片段并继续吗？"
+        estimate_text = (
+            tr("约 ¥{cost:.2f}", "about ¥{cost:.2f}", cost=estimate)
+            if estimate >= 0.005 else tr("不足 ¥0.01", "less than ¥0.01")
+        )
+        msg = tr(
+            "「{name}」有 {count} 个片段结果未知（共约 {seconds:.1f} 秒音频）。\n\n上次请求已发出但没有保存到结果，服务端可能已受理并计费。\n重试会重新发送这 {count} 个片段，可能再次产生 {estimate} 的费用（按刊例价估算，最终以 DeepSeek 账单为准）。\n\n确认重试这些未知片段并继续吗？",
+            "“{name}” has {count} chunks with unknown results (about {seconds:.1f} seconds of audio).\n\nThe previous request was sent but no result was saved, so the server may have processed and billed it.\nRetrying will resend these {count} chunks and may incur another {estimate} (estimated from list price; DeepSeek's bill is authoritative).\n\nRetry these unknown chunks and continue?",
+            name=task.name, count=len(uncertain), seconds=seconds, estimate=estimate_text,
         )
         if not ask_confirm(
-            self, "确认重试未知片段", msg,
-            confirm_text="重试未知片段并继续", cancel_text="暂不重试",
+            self, tr("确认重试未知片段", "Confirm retry of unknown chunks"), msg,
+            confirm_text=tr("重试未知片段并继续", "Retry unknown chunks and continue"),
+            cancel_text=tr("暂不重试", "Do not retry now"),
         ):
             return
         try:
             n = self.repo.confirm_uncertain_retry(task.job_id)
         except CheckpointError as exc:
-            show_warning(self, "确认失败", str(exc))
+            show_warning(self, tr("确认失败", "Confirmation failed"), str(exc))
             return
         if n <= 0:
-            self._show_toast("没有待确认的片段")
+            self._show_toast(tr("没有待确认的片段", "No chunks need confirmation"))
             return
         task.state = "paused"
         task.error = ""
@@ -1232,23 +1328,23 @@ class MainWindow(QMainWindow):
     def _open_task_file(self, task: UiTask, *, prefer: str = "srt") -> None:
         path = self._task_srt_path(task)
         if not path:
-            self._show_toast("还没有可打开的字幕文件")
+            self._show_toast(tr("还没有可打开的字幕文件", "No subtitle file is available to open yet"))
             return
         p = Path(path)
         if not p.is_file():
-            self._show_toast("字幕文件已不存在，可能被移动或删除了")
+            self._show_toast(tr("字幕文件已不存在，可能被移动或删除了", "The subtitle file no longer exists; it may have been moved or deleted"))
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(p))):
-            self._show_toast("无法打开字幕文件，请检查默认程序设置")
+            self._show_toast(tr("无法打开字幕文件，请检查默认程序设置", "Could not open the subtitle file; check your default application settings"))
 
     def _open_subtitle_editor(self, task: UiTask) -> None:
         srt_path = self._task_srt_path(task)
         if not srt_path:
-            self._show_toast("还没有可编辑的字幕文件")
+            self._show_toast(tr("还没有可编辑的字幕文件", "No subtitle file is available to edit yet"))
             return
         path = Path(srt_path)
         if not path.is_file():
-            self._show_toast("字幕文件已不存在，可能被移动或删除了")
+            self._show_toast(tr("字幕文件已不存在，可能被移动或删除了", "The subtitle file no longer exists; it may have been moved or deleted"))
             return
         txt_candidate = path.with_suffix(".txt")
         try:
@@ -1263,7 +1359,7 @@ class MainWindow(QMainWindow):
                 media_tools=self.tools,
             )
         except (SubtitleEditError, OSError) as exc:
-            show_warning(self, "无法打开字幕编辑器", f"读取字幕文件失败：\n{exc}")
+            show_warning(self, tr("无法打开字幕编辑器", "Could not open subtitle editor"), tr("读取字幕文件失败：\n{error}", "Could not read the subtitle file:\n{error}", error=exc))
             return
         dialog.exec()
         saved = dialog.was_saved
@@ -1276,12 +1372,12 @@ class MainWindow(QMainWindow):
             self._record_recent(task, path, count, mode="recognition")
             self._new_task_card_state(task)
             self._refresh_queue_ui()
-            self._show_toast(f"字幕已保存，共 {count} 条")
+            self._show_toast(tr("字幕已保存，共 {count} 条", "Subtitles saved: {count} cues", count=count))
 
     def _open_manual_subtitle_editor(self, task: UiTask) -> None:
         """普通视频不调用 ASR，直接从空字幕开始手动打字幕。"""
         if task.state != "waiting" or task.job_id is not None:
-            self._show_toast("当前任务已开始识别，不能切换到手动模式")
+            self._show_toast(tr("当前任务已开始识别，不能切换到手动模式", "Recognition has already started for this task, so manual mode cannot be used"))
             return
         settings = self.store.load()
         if settings.output_mode == "custom" and settings.output_dir:
@@ -1295,7 +1391,7 @@ class MainWindow(QMainWindow):
                 out_dir, Path(task.path).stem, bool(settings.save_txt), reserved=reserved
             )
         except (OSError, PipelineError) as exc:
-            show_warning(self, "无法开始手动打字幕", f"无法准备输出路径：\n{exc}")
+            show_warning(self, tr("无法开始手动打字幕", "Could not start manual subtitling"), tr("无法准备输出路径：\n{error}", "Could not prepare output paths:\n{error}", error=exc))
             return
         srt_path = paths["srt"]
         txt_path = paths["txt"]
@@ -1313,7 +1409,7 @@ class MainWindow(QMainWindow):
                 media_tools=self.tools,
             )
         except (SubtitleEditError, OSError) as exc:
-            show_warning(self, "无法打开字幕编辑器", str(exc))
+            show_warning(self, tr("无法打开字幕编辑器", "Could not open subtitle editor"), str(exc))
             return
         dialog.exec()
         saved = dialog.was_saved
@@ -1335,16 +1431,16 @@ class MainWindow(QMainWindow):
         self._record_recent(task, srt_path, count, mode="manual")
         self._new_task_card_state(task)
         self._refresh_queue_ui()
-        self._show_toast(f"手动字幕已保存，共 {count} 条")
+        self._show_toast(tr("手动字幕已保存，共 {count} 条", "Manual subtitles saved: {count} cues", count=count))
 
     def _open_task_folder(self, task: UiTask) -> None:
         srt_path = self._task_srt_path(task)
         folder = Path(srt_path).parent if srt_path else Path(task.path).parent
         if not folder.is_dir():
-            self._show_toast("文件夹已不存在")
+            self._show_toast(tr("文件夹已不存在", "The folder no longer exists"))
             return
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(folder))):
-            self._show_toast("无法打开文件夹")
+            self._show_toast(tr("无法打开文件夹", "Could not open the folder"))
 
     # ------------------------------------------------------------ window events
     def resizeEvent(self, event: QResizeEvent) -> None:  # noqa: N802
@@ -1363,9 +1459,12 @@ class MainWindow(QMainWindow):
         if self._processing and self._worker is not None:
             if not self._closing:
                 if ask_confirm(
-                    self, "仍在识别",
-                    "任务正在识别中。现在退出会停止任务并保留已完成片段，下次可以继续。\n\n确定停止并退出吗？",
-                    confirm_text="停止并退出", cancel_text="继续识别",
+                    self, tr("仍在识别", "Recognition in progress"),
+                    tr(
+                        "任务正在识别中。现在退出会停止任务并保留已完成片段，下次可以继续。\n\n确定停止并退出吗？",
+                        "Recognition is still running. Exiting now stops the task and keeps finished chunks so you can continue later.\n\nStop and exit?",
+                    ),
+                    confirm_text=tr("停止并退出", "Stop and exit"), cancel_text=tr("继续识别", "Keep recognizing"),
                 ):
                     self._closing = True
                     self._request_stop()
