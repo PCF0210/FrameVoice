@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import time
 from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
 from PySide6.QtGui import QMouseEvent, QTextCursor
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QTableView, QTableWidget
+from PySide6.QtWidgets import QApplication, QDialog, QTableView, QTableWidget
 
 from framevoice.core.subtitle_edit import draft_file_path, parse_srt, save_srt_file
 from framevoice.core.media import EnergyEnvelope
@@ -49,6 +50,14 @@ def make_editor(
     dialog.show()
     QTest.qWait(30)
     return dialog, srt, txt
+
+
+def wait_editor_task(dialog, timeout: float = 10.0) -> None:
+    deadline = time.monotonic() + timeout
+    while dialog._background_task is not None and time.monotonic() < deadline:
+        QTest.qWait(15)
+    QTest.qWait(20)
+    assert dialog._background_task is None, "editor background task did not finish"
 
 
 def test_editor_text_time_undo_find_replace_and_save(work_tmp, editor_qapp):
@@ -857,10 +866,11 @@ def test_editor_translate_subtitles_is_undoable_and_never_shows_api_key(work_tmp
     monkeypatch.setattr("framevoice.ui.subtitle_editor.translate_cues", fake_translate)
     secret = "sk-ui-secret-do-not-display-12345"
     try:
-        count = dialog._translate_subtitles(
+        started = dialog._translate_subtitles(
             TranslateOptions(target_language="en", mode="bilingual", selected_only=False), api_key=secret,
         )
-        assert count == 2
+        assert started is True
+        wait_editor_task(dialog)
         assert [c.text for c in dialog.cues] == ["第一句\n[EN] 第一句", "第二句\n[EN] 第二句"]
         assert [(c.start_ms, c.end_ms) for c in dialog.cues] == [(0, 1800), (2000, 3800)]
         assert secret not in dialog.status_label.text()
@@ -869,10 +879,12 @@ def test_editor_translate_subtitles_is_undoable_and_never_shows_api_key(work_tmp
 
         # 仅翻译选中行时只修改对应源字幕，并作为独立撤销步骤记录。
         dialog._select_row(1)
-        count = dialog._translate_subtitles(
+        started = dialog._translate_subtitles(
             TranslateOptions(target_language="en", mode="replace", selected_only=True), api_key=secret,
         )
-        assert count == 1 and len(calls) == 2 and len(calls[1][0]) == 1
+        assert started is True
+        wait_editor_task(dialog)
+        assert len(calls) == 2 and len(calls[1][0]) == 1
         assert dialog.cues[0].text == "第一句\n[EN] 第一句"
         assert dialog.cues[1].text == "[EN] 第二句"
         assert dialog._history.undo_count == 2
@@ -924,6 +936,7 @@ def test_editor_word_alignment_export_and_burn_wiring(work_tmp, editor_qapp, mon
         monkeypatch.setattr("framevoice.ui.subtitle_editor.burn_subtitles", fake_burn)
         output = work_tmp / "burned.mp4"
         assert dialog._burn_subtitles_to(output, style_id="cinema") is True
+        wait_editor_task(dialog)
         assert captured["cues"] == cues and captured["kwargs"]["style_id"] == "cinema"
         assert output.is_file() and dialog.isEnabled()
         assert "字幕烧录完成" in dialog.status_label.text()
@@ -1006,3 +1019,301 @@ def test_editor_english_interface_and_dynamic_quality_messages(work_tmp, editor_
             dialog.close()
             dialog.deleteLater()
             QTest.qWait(20)
+
+
+def test_editor_realtime_video_subtitle_preview_overlay_and_styles(work_tmp, editor_qapp):
+    cues = [Cue(0, 1200, "第一句字幕"), Cue(1500, 3200, "Second line")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=5000)
+    try:
+        overlay = dialog._preview_overlay
+        assert overlay is not None and overlay.isVisible()
+        assert overlay.style_id == "classic"
+        assert overlay.active_text == "第一句字幕"
+        dialog._seek_to(1800)
+        assert overlay.active_text == "Second line"
+        dialog._seek_to(1300)  # between cues -> no subtitle visible
+        assert overlay.active_text == ""
+        dialog._seek_to(100)
+        dialog.preview_style_combo.setCurrentIndex(dialog.preview_style_combo.findData("short_video"))
+        assert dialog._preview_style_id == "short_video"
+        assert overlay.style_id == "short_video"
+        dialog.preview_safe_area_check.setChecked(True)
+        assert overlay._show_safe_area is True
+        dialog.preview_overlay_check.setChecked(False)
+        assert not overlay.isVisible()
+        dialog.preview_overlay_check.setChecked(True)
+        assert not overlay.grab().isNull()
+
+        # 编辑当前活动字幕后，预览层立即更新文本。
+        dialog._select_row(0)
+        dialog.text_edit.setPlainText("实时更新的字幕")
+        assert overlay.active_text == "实时更新的字幕"
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)
+
+
+def test_editor_imports_vtt_and_other_supported_formats(work_tmp, editor_qapp, monkeypatch):
+    import framevoice.ui.subtitle_editor as editor_module
+    from framevoice.core.subtitle_formats import export_subtitle_file
+
+    original = [Cue(0, 1200, "原文"), Cue(1500, 3000, "Original")]
+    dialog, _srt, _txt = make_editor(work_tmp, original)
+    monkeypatch.setattr(editor_module, "ask_confirm", lambda *args, **kwargs: True)
+    try:
+        vtt = work_tmp / "import.vtt"
+        export_subtitle_file(vtt, [Cue(0, 900, "来自 VTT"), Cue(1000, 2100, "Second")], "vtt")
+        dialog._dirty = True
+        assert dialog._import_subtitle_path(vtt) is True
+        assert dialog.cues == [Cue(0, 900, "来自 VTT"), Cue(1000, 2100, "Second")]
+        dialog._undo()
+        assert dialog.cues == original
+
+        # 统一入口也支持 ASS/SSA/LRC/JSON。
+        for idx, fmt in enumerate(("ass", "ssa", "lrc", "json")):
+            path = work_tmp / f"import-{idx}.{fmt}"
+            export_subtitle_file(path, [Cue(0, 1000, "格式测试")], fmt)
+            dialog._dirty = True
+            assert dialog._import_subtitle_path(path) is True
+            assert dialog.cues and dialog.cues[0].text == "格式测试"
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)
+
+
+def test_editor_quality_issue_navigation_wraps_direction_and_reveals_filtered_row(work_tmp, editor_qapp):
+    cues = [
+        Cue(0, 500, "Alpha quick"),
+        Cue(600, 2600, "Beta 正常字幕内容"),
+        Cue(2700, 11700, "Gamma 很久的字幕内容"),
+    ]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=13000)
+    try:
+        shortcut_keys = {shortcut.key().toString() for shortcut in dialog._shortcuts}
+        assert {"F8", "Shift+F8", "Ctrl+Shift+S"}.issubset(shortcut_keys)
+        dialog._select_row(0)
+        assert dialog._go_to_adjacent_issue(1) is True
+        assert dialog._selected_index() == 2 and dialog._position_ms == 2700
+        assert "质量问题" in dialog.status_label.text()
+        assert dialog._go_to_adjacent_issue(1) is True
+        assert dialog._selected_index() == 0
+        assert dialog._go_to_adjacent_issue(-1) is True
+        assert dialog._selected_index() == 2
+        assert dialog.btn_next_issue.isEnabled()
+
+        # 当前筛选隐藏目标时，问题导航会自动清除筛选并定位到源字幕。
+        dialog.search_edit.setText("Alpha")
+        assert dialog.table.rowCount() == 1
+        dialog._select_row(0)
+        assert dialog._go_to_adjacent_issue(1) is True
+        assert dialog._selected_index() == 2
+        assert dialog.search_edit.text() == "" and dialog.table.rowCount() == 3
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)
+
+
+def test_editor_saves_and_reopens_fvproj_with_style_cache_and_alignment(work_tmp, editor_qapp):
+    from framevoice.core.subtitle_project import load_project_snapshot
+    from framevoice.ui.subtitle_editor import SubtitleEditorDialog
+
+    cues = [Cue(0, 1400, "第一句"), Cue(1600, 3200, "Second")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=5000)
+    restored = None
+    try:
+        dialog.preview_style_combo.setCurrentIndex(dialog.preview_style_combo.findData("cinema"))
+        dialog._translation_cache.put("第一句", "First line", "en", "deepseek-chat")
+        alignment = {"format": "framevoice-word-alignment-v1", "cues": [{"index": 1, "words": []}]}
+        dialog._last_word_alignment_payload = alignment
+        project = work_tmp / "saved.fvproj"
+        assert dialog._save_project_to(project) is True
+        snapshot = load_project_snapshot(project)
+        assert snapshot.cues == tuple(cues)
+        assert snapshot.preview_style_id == "cinema"
+        assert snapshot.word_alignment == alignment
+
+        # 直接以项目方式启动编辑器：项目内容优先于空的同名 SRT 路径。
+        new_srt = work_tmp / "reopened.srt"
+        restored = SubtitleEditorDialog(
+            None, srt_path=new_srt, media_path=None, is_video=False, duration_ms=5000,
+            enable_media=False, draft_dir=work_tmp / "project-drafts", draft_restore=False,
+            project_path=project,
+        )
+        assert restored.cues == cues
+        assert restored._preview_style_id == "cinema"
+        assert restored.preview_style_combo.currentData() == "cinema"
+        assert restored._preview_overlay.style_id == "cinema"
+        assert restored._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+        assert restored._last_word_alignment_payload == alignment
+        assert not restored._dirty
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater()
+        if restored is not None:
+            restored._saved_cues = tuple(restored.cues)
+            restored._dirty = False
+            restored.close(); restored.deleteLater()
+        QTest.qWait(30)
+
+
+def test_editor_background_burn_is_nonblocking_reports_progress_and_cancels(work_tmp, editor_qapp, monkeypatch):
+    import threading
+    from framevoice.core.media import MediaCancelled
+
+    cues = [Cue(0, 1200, "Render me")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=3000)
+    try:
+        dialog.media_path.write_bytes(b"fake media")
+        dialog._is_video = True
+        dialog._video_duration_ms = 3000
+        dialog._sync_actions()
+        started = threading.Event()
+
+        def slow_burn(source, output, burn_cues, **kwargs):
+            kwargs["progress"](37)
+            started.set()
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline:
+                if kwargs["cancel_event"].is_set():
+                    raise MediaCancelled("cancelled")
+                time.sleep(0.02)
+            raise AssertionError("fake burn was not cancelled")
+
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.burn_subtitles", slow_burn)
+        before = time.monotonic()
+        assert dialog._burn_subtitles_to(work_tmp / "slow.mp4") is True
+        assert time.monotonic() - before < 0.5  # 调用立即返回，不阻塞 GUI
+        assert dialog._background_task is not None
+        assert dialog.task_panel.isVisible() and not dialog.edit_panel.isEnabled()
+        deadline = time.monotonic() + 3.0
+        while not started.is_set() and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert started.is_set()
+        while dialog.task_progress.value() != 37 and time.monotonic() < deadline:
+            QTest.qWait(10)
+        assert dialog.task_progress.value() == 37
+        dialog._cancel_background_task()
+        wait_editor_task(dialog)
+        assert "已取消字幕烧录" in dialog.status_label.text()
+        assert not dialog.task_panel.isVisible() and dialog.edit_panel.isEnabled()
+        assert not (work_tmp / "slow.mp4").exists()
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)
+
+
+def test_editor_background_translation_persists_partial_cache_before_failure(work_tmp, editor_qapp, monkeypatch):
+    from framevoice.core.subtitle_project import load_project_snapshot
+    from framevoice.core.subtitles import Cue as SubtitleCue
+    from framevoice.core.translation import TranslationError
+    from framevoice.ui.subtitle_tools_dialog import TranslateOptions
+
+    cues = [Cue(0, 1500, "第一句"), Cue(1700, 3200, "第二句")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=4500)
+    try:
+        project = work_tmp / "translation.fvproj"
+        assert dialog._save_project_to(project) is True
+
+        def partial_failure(source, **kwargs):
+            cache = kwargs["cache"]
+            cache.put(source[0].text, "First line", "en", "deepseek-chat")
+            kwargs["on_cache_update"](cache)
+            raise TranslationError("second batch failed")
+
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.translate_cues", partial_failure)
+        assert dialog._translate_subtitles(
+            TranslateOptions("en", "replace", False), api_key="sk-cache-ui-test-123456",
+        ) is True
+        wait_editor_task(dialog)
+        assert [c.text for c in dialog.cues] == ["第一句", "第二句"]  # 失败批次不修改字幕
+        assert "已完成批次已缓存" in dialog.status_label.text()
+        assert dialog._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+        assert len(load_project_snapshot(project).translation_cache) == 1
+
+        # 即使草稿被清理，本地翻译缓存 sidecar 仍能在重新打开 SRT 时恢复。
+        from framevoice.core.subtitle_edit import delete_editor_draft
+        from framevoice.ui.subtitle_editor import SubtitleEditorDialog
+        delete_editor_draft(dialog.draft_dir, dialog.srt_path)
+        reopened = SubtitleEditorDialog(
+            None, srt_path=dialog.srt_path, media_path=None, is_video=False, duration_ms=4500,
+            enable_media=False, draft_dir=dialog.draft_dir, draft_restore=False,
+        )
+        try:
+            assert reopened._translation_cache.get("第一句", "en", "deepseek-chat") == "First line"
+        finally:
+            reopened._saved_cues = tuple(reopened.cues)
+            reopened._dirty = False
+            reopened.close(); reopened.deleteLater()
+
+        # 再次翻译时后台任务拿到已有缓存，只补未完成文本。
+        seen_cache = {}
+
+        def resumed(source, **kwargs):
+            cache = kwargs["cache"]
+            seen_cache["first"] = cache.get("第一句", "en", "deepseek-chat")
+            seen_cache["second"] = cache.get("第二句", "en", "deepseek-chat")
+            return [SubtitleCue(c.start_ms, c.end_ms, "[EN] " + c.text) for c in source]
+
+        monkeypatch.setattr("framevoice.ui.subtitle_editor.translate_cues", resumed)
+        assert dialog._translate_subtitles(
+            TranslateOptions("en", "replace", False), api_key="sk-cache-ui-test-123456",
+        ) is True
+        wait_editor_task(dialog)
+        assert seen_cache == {"first": "First line", "second": None}
+        assert [c.text for c in dialog.cues] == ["[EN] 第一句", "[EN] 第二句"]
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)
+
+
+def test_editor_video_trim_runs_in_background_and_syncs_subtitles(work_tmp, editor_qapp, monkeypatch):
+    import framevoice.ui.subtitle_editor as editor_module
+    from framevoice.core.video_edit import VideoEditResult
+    from framevoice.ui.video_clip_dialog import VideoClipOptions
+
+    cues = [Cue(0, 1200, "A"), Cue(1300, 2600, "B")]
+    dialog, _srt, _txt = make_editor(work_tmp, cues, duration_ms=4000)
+    try:
+        dialog.media_path.write_bytes(b"fake video")
+        dialog._is_video = True
+        output = work_tmp / "trimmed.mp4"
+        opts = VideoClipOptions(500, 2000, False, "precise", output, True)
+
+        class FakeClipDialog:
+            def __init__(self, *args, **kwargs):
+                pass
+
+            def exec(self):
+                return QDialog.DialogCode.Accepted
+
+            def options(self):
+                return opts
+
+            def deleteLater(self):
+                pass
+
+        def fake_edit(source, target, start_ms, end_ms, **kwargs):
+            assert kwargs["progress"] is not None and kwargs["cancel_event"] is not None
+            kwargs["progress"](58)
+            Path(target).write_bytes(b"trimmed video")
+            return VideoEditResult(str(target), [Cue(0, 1000, "A")], 1500, ((500, 2000),))
+
+        monkeypatch.setattr(editor_module, "VideoClipDialog", FakeClipDialog)
+        monkeypatch.setattr(editor_module, "edit_video", fake_edit)
+        dialog._open_video_clip_dialog()
+        assert dialog._background_task is not None and dialog._background_kind == "trim"
+        assert not dialog.edit_panel.isEnabled()
+        wait_editor_task(dialog)
+        assert "视频剪辑完成" in dialog.status_label.text()
+        assert output.is_file() and output.with_suffix(".srt").is_file()
+        assert parse_srt(output.with_suffix(".srt").read_text(encoding="utf-8")) == [Cue(0, 1000, "A")]
+    finally:
+        dialog._saved_cues = tuple(dialog.cues)
+        dialog._dirty = False
+        dialog.close(); dialog.deleteLater(); QTest.qWait(20)

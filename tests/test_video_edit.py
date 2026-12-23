@@ -46,14 +46,17 @@ def make_video(path):
 def test_edit_video_precise_clip_with_subtitle_remap(work_tmp):
     tools = make_video(work_tmp / "source.mp4")
     cues = [Cue(0, 600, "A"), Cue(600, 1000, "B"), Cue(1000, 1600, "C")]
+    progress_values: list[int] = []
     result = edit_video(
         work_tmp / "source.mp4", work_tmp / "clip.mp4", 500, 1200,
         mode="precise", cues=cues, tools=tools, timeout=60,
+        progress=progress_values.append,
     )
     info = probe_media(result.output_path, tools)
     assert info.has_video and info.has_audio
     assert abs(info.duration_ms - 700) <= 180
     assert result.cues == [Cue(0, 100, "A"), Cue(100, 500, "B"), Cue(500, 700, "C")]
+    assert progress_values and progress_values[-1] == 100
     with pytest.raises(MediaError):
         edit_video(result.output_path, result.output_path, 0, 100, tools=tools)
 

@@ -42,6 +42,9 @@ class EditorDraft:
     srt_path: str
     updated_at: str
     cues: tuple[Cue, ...]
+    preview_style_id: str = "classic"
+    translation_cache: tuple[dict, ...] = ()
+    word_alignment: dict | None = None
 
 
 @dataclass
@@ -741,15 +744,21 @@ def save_editor_draft(
     *,
     base_mtime_ns: int = 0,
     base_size: int = 0,
+    preview_style_id: str = "classic",
+    translation_cache=None,
+    word_alignment=None,
 ) -> Path:
     """把编辑器当前字幕保存为本地恢复草稿（允许暂存尚未通过校验的编辑状态）。"""
     path = draft_file_path(draft_dir, srt_path)
     payload = {
-        "version": 1,
+        "version": 2,
         "srt_path": str(Path(srt_path).resolve()),
         "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         "base_mtime_ns": int(base_mtime_ns),
         "base_size": int(base_size),
+        "preview_style_id": str(preview_style_id or "classic"),
+        "translation_cache": list(translation_cache or ()),
+        "word_alignment": word_alignment,
         "cues": [
             {"start_ms": int(c.start_ms), "end_ms": int(c.end_ms), "text": c.text}
             for c in cues
@@ -763,7 +772,7 @@ def load_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike)
     path = draft_file_path(draft_dir, srt_path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(data, dict) or data.get("version") != 1:
+        if not isinstance(data, dict) or data.get("version") not in {1, 2}:
             return None
         if _normalise_path_key(data.get("srt_path", "")) != _normalise_path_key(srt_path):
             return None
@@ -779,6 +788,9 @@ def load_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike)
             srt_path=str(data.get("srt_path", "")),
             updated_at=str(data.get("updated_at", "")),
             cues=tuple(cues),
+            preview_style_id=str(data.get("preview_style_id") or "classic"),
+            translation_cache=tuple(item for item in data.get("translation_cache", []) if isinstance(item, dict)),
+            word_alignment=data.get("word_alignment") if isinstance(data.get("word_alignment"), dict) else None,
         )
     except (OSError, ValueError, TypeError, KeyError, json.JSONDecodeError):
         return None

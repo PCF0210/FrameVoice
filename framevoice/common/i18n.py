@@ -81,6 +81,11 @@ _CORE_LABELS = {
     "音频能量分析超时": "Audio energy analysis timed out",
     "找不到源视频文件": "Source video file was not found",
     "输出文件不能覆盖源视频，请选择新的文件名": "The output cannot overwrite the source video; choose a new filename",
+    "字幕文件中没有可导入的字幕条目": "The subtitle file contains no importable cues",
+    "不是有效的 WebVTT 字幕文件": "Not a valid WebVTT subtitle file",
+    "JSON 字幕缺少 cues 数组": "The JSON subtitle file is missing a cues array",
+    "不支持的字幕导入格式：": "Unsupported subtitle import format: ",
+    "不是有效的 FrameVoice 项目文件": "Not a valid FrameVoice project file",
 }
 for _source, _english in _CORE_LABELS.items():
     EN_TRANSLATIONS[_source] = _english
@@ -201,6 +206,19 @@ def localize_core_error(message: object) -> str:
         (r"^未知的 ASS 样式模板：(.+)$", "Unknown ASS style template: {0}"),
         (r"^未知的 SSA 样式模板：(.+)$", "Unknown SSA style template: {0}"),
         (r"^不支持的导出格式：(.+)$", "Unsupported export format: {0}"),
+        (r"^无效的时间码：(.+)$", "Invalid timecode: {0}"),
+        (r"^无效的 ASS/SSA 时间码：(.+)$", "Invalid ASS/SSA timecode: {0}"),
+        (r"^JSON 字幕解析失败：(.+)$", "Could not parse JSON subtitles: {0}"),
+        (r"^第 (\d+) 条 JSON 字幕格式无效$", "JSON subtitle {0} has an invalid structure"),
+        (r"^第 (\d+) 条 JSON 字幕文本为空$", "JSON subtitle {0} has empty text"),
+        (r"^第 (\d+) 条 JSON 字幕时间格式无效$", "JSON subtitle {0} has invalid timing"),
+        (r"^读取字幕文件失败：(.+)$", "Could not read the subtitle file: {0}"),
+        (r"^不支持的字幕导入格式：(.+)$", "Unsupported subtitle import format: {0}"),
+        (r"^项目文件不存在：(.+)$", "Project file does not exist: {0}"),
+        (r"^不支持的项目文件版本：(.+)$", "Unsupported project file version: {0}"),
+        (r"^无法打开项目文件：(.+)$", "Could not open project file: {0}"),
+        (r"^保存项目失败：(.+)$", "Could not save project: {0}"),
+        (r"^读取项目失败：(.+)$", "Could not read project: {0}"),
     )
     for pattern, english in patterns:
         match = re.match(pattern, text)

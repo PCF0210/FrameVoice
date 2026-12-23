@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import json
+import threading
 
 import pytest
 
 from framevoice.core.subtitles import Cue
 from framevoice.core.translation import (
+    TranslationCache,
+    TranslationCancelled,
     TranslationError,
     request_translations,
     translate_cues,
@@ -101,3 +104,83 @@ def test_translation_validates_target_and_key_without_requests(asr_server):
     with pytest.raises(TranslationError, match="API Key"):
         request_translations(["hello"], target_language="en", api_key="  ", endpoint=asr_server["url"])
     assert not asr_server["requests"]
+
+
+def test_translation_cache_deduplicates_and_only_requests_missing_text(asr_server):
+    asr_server["handler"] = _reply_translations
+    secret = "sk-cache-test-key-123456789"
+    cache = TranslationCache()
+    cues = [Cue(0, 1000, "same"), Cue(1000, 2000, "same"), Cue(2000, 3000, "unique")]
+    first = translate_cues(
+        cues, target_language="en", api_key=secret, batch_size=1,
+        endpoint=asr_server["url"], model="cache-model", cache=cache,
+    )
+    assert [c.text for c in first] == ["[EN] same", "[EN] same", "[EN] unique"]
+    assert len(cache) == 2
+    assert len(asr_server["requests"]) == 2  # 重复的 same 只请求一次
+
+    asr_server["requests"].clear()
+    second = translate_cues(
+        cues, target_language="en", api_key=secret, batch_size=1,
+        endpoint=asr_server["url"], model="cache-model", cache=cache,
+    )
+    assert [c.text for c in second] == [c.text for c in first]
+    assert asr_server["requests"] == []
+
+    extended = cues + [Cue(3000, 4000, "only new")]
+    third = translate_cues(
+        extended, target_language="en", api_key=secret,
+        endpoint=asr_server["url"], model="cache-model", cache=cache,
+    )
+    assert len(asr_server["requests"]) == 1
+    payload = json.loads(asr_server["requests"][0]["body"].decode("utf-8"))
+    assert [item["text"] for item in json.loads(payload["messages"][1]["content"])] == ["only new"]
+    assert third[-1].text == "[EN] only new"
+
+
+def test_translation_cancel_and_failure_keep_completed_batches_cached(asr_server):
+    secret = "sk-partial-cache-key-123456"
+    cancel_event = threading.Event()
+    cache = TranslationCache()
+
+    def progress(done, _total):
+        if done == 1:
+            cancel_event.set()
+
+    asr_server["handler"] = _reply_translations
+    with pytest.raises(TranslationCancelled):
+        translate_cues(
+            [Cue(0, 1000, "one"), Cue(1000, 2000, "two")], target_language="en",
+            api_key=secret, batch_size=1, endpoint=asr_server["url"], model="cancel-model",
+            cache=cache, progress=progress, cancel_event=cancel_event,
+        )
+    assert len(cache) == 1 and len(asr_server["requests"]) == 1
+
+    # 模拟第二批失败：首批仍在缓存，恢复后只请求第二批。
+    cache2 = TranslationCache()
+    asr_server["requests"].clear()
+    calls = {"count": 0}
+
+    def flaky(request):
+        calls["count"] += 1
+        if calls["count"] == 2:
+            return 503, {"error": {"message": "busy"}}, {}
+        return _reply_translations(request)
+
+    asr_server["handler"] = flaky
+    with pytest.raises(TranslationError):
+        translate_cues(
+            [Cue(0, 1000, "alpha"), Cue(1000, 2000, "beta")], target_language="en",
+            api_key=secret, batch_size=1, endpoint=asr_server["url"], model="partial-model", cache=cache2,
+        )
+    assert len(cache2) == 1
+    asr_server["requests"].clear()
+    asr_server["handler"] = _reply_translations
+    resumed = translate_cues(
+        [Cue(0, 1000, "alpha"), Cue(1000, 2000, "beta")], target_language="en",
+        api_key=secret, batch_size=1, endpoint=asr_server["url"], model="partial-model", cache=cache2,
+    )
+    assert [c.text for c in resumed] == ["[EN] alpha", "[EN] beta"]
+    assert len(asr_server["requests"]) == 1
+    payload = json.loads(asr_server["requests"][0]["body"].decode("utf-8"))
+    assert [item["text"] for item in json.loads(payload["messages"][1]["content"])] == ["beta"]

@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 import os
-import subprocess
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .media import MediaError, MediaTools, _CREATE_NO_WINDOW, _decode, _last_meaningful_line, probe_media, resolve_tools
+from .ffmpeg_task import run_ffmpeg_process
+from .media import MediaError, MediaTools, probe_media, resolve_tools
 from .subtitles import Cue
 
 
@@ -62,18 +63,19 @@ def _s(ms: int) -> str:
     return f"{ms / 1000.0:.3f}"
 
 
-def _run_ffmpeg(args: list[str], *, timeout: float) -> None:
-    try:
-        proc = subprocess.run(
-            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            timeout=timeout, creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MediaError("视频剪辑超时") from exc
-    except OSError as exc:
-        raise MediaError(f"无法启动 FFmpeg：{exc}") from exc
-    if proc.returncode != 0:
-        raise MediaError("视频剪辑失败：" + _last_meaningful_line(_decode(proc.stderr or b"")))
+def _run_ffmpeg(
+    args: list[str], *, timeout: float, duration_ms: int,
+    progress=None, cancel_event: threading.Event | None = None,
+) -> None:
+    run_ffmpeg_process(
+        args,
+        timeout=timeout,
+        duration_ms=duration_ms,
+        progress=progress,
+        cancel_event=cancel_event,
+        failure_prefix="视频剪辑失败",
+        timeout_message="视频剪辑超时",
+    )
 
 
 def edit_video(
@@ -87,6 +89,8 @@ def edit_video(
     cues: list[Cue] | None = None,
     tools: MediaTools | None = None,
     timeout: float | None = None,
+    progress=None,
+    cancel_event: threading.Event | None = None,
 ) -> VideoEditResult:
     """导出片段或删除区间后拼接。mode=precise 重新编码，fast 仅用于单片段流复制。"""
     src = Path(source).expanduser().resolve()
@@ -105,6 +109,7 @@ def edit_video(
         raise MediaError("该文件没有视频画面，无法执行视频剪辑")
     duration = int(info.duration_ms)
     ranges = keep_ranges_for_edit(duration, start_ms, end_ms, delete=delete)
+    out_duration = sum(b - a for a, b in ranges)
     dst.parent.mkdir(parents=True, exist_ok=True)
     temp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp{dst.suffix or '.mp4'}")
     common_tail = ["-movflags", "+faststart", "-y", str(temp)]
@@ -113,14 +118,14 @@ def edit_video(
         length = seg_end - seg_start
         if mode == "fast":
             args = [
-                tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y",
                 "-ss", _s(seg_start), "-i", str(src), "-t", _s(length),
                 "-map", "0:v:0?", "-map", "0:a:0?", "-c", "copy",
                 "-avoid_negative_ts", "make_zero", "-movflags", "+faststart", str(temp),
             ]
         else:
             args = [
-                tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+                tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y",
                 "-ss", _s(seg_start), "-i", str(src), "-t", _s(length),
                 "-map", "0:v:0?", "-map", "0:a:0?",
                 "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -141,7 +146,7 @@ def edit_video(
             concat_inputs.append(f"[v{idx}][a{idx}]")
         filter_complex = ";".join(parts) + f";{''.join(concat_inputs)}concat=n={len(ranges)}:v=1:a=1[vout][aout]"
         args = [
-            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-nostats", "-progress", "pipe:1", "-y",
             "-i", str(src), "-filter_complex", filter_complex,
             "-map", "[vout]", "-map", "[aout]",
             "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
@@ -150,7 +155,10 @@ def edit_video(
     if timeout is None:
         timeout = max(300.0, duration / 1000.0 * 5.0)
     try:
-        _run_ffmpeg(args, timeout=timeout)
+        _run_ffmpeg(
+            args, timeout=timeout, duration_ms=out_duration,
+            progress=progress, cancel_event=cancel_event,
+        )
         if not temp.is_file() or temp.stat().st_size <= 0:
             raise MediaError("视频剪辑完成但输出文件为空")
         os.replace(temp, dst)
@@ -159,6 +167,5 @@ def edit_video(
             temp.unlink(missing_ok=True)
         except OSError:
             pass
-    out_duration = sum(b - a for a, b in ranges)
     mapped_cues = remap_cues_for_segments(list(cues or []), ranges)
     return VideoEditResult(str(dst), mapped_cues, out_duration, ranges)

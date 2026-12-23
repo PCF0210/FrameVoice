@@ -5,12 +5,13 @@ from __future__ import annotations
 import os
 import math
 import bisect
+import json
 import time
 from array import array
 from pathlib import Path
 
-from PySide6.QtCore import QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QBrush, QColor, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
+from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMessageBox,
     QPlainTextEdit,
+    QProgressBar,
     QPushButton,
     QScrollBar,
     QSizePolicy,
@@ -82,9 +84,11 @@ from ..core.subtitle_formats import (
     STYLE_BY_ID,
     STYLE_TEMPLATES,
     export_subtitle_file,
+    load_subtitle_file,
 )
-from ..core.translation import TranslationError, translate_cues
-from ..core.word_align import align_cues_words, save_word_alignment
+from ..core.subtitle_project import ProjectSnapshot, SubtitleProjectError, load_project_snapshot, save_project_snapshot
+from ..core.translation import TranslationCache, TranslationCancelled, TranslationError, get_translation_model, translate_cues
+from ..core.word_align import align_cues_words, save_word_alignment, word_alignment_payload
 from ..core.subtitles import Cue, format_srt_time
 from ..core.media import (
     EnergyEnvelope,
@@ -101,6 +105,7 @@ from .dialogs import ask_confirm, show_warning
 from .subtitle_table import SubtitleTableModel, SubtitleTableView
 from .subtitle_tools_dialog import BurnSubtitleDialog, TranslateDialog
 from .video_clip_dialog import VideoClipDialog
+from .async_task import BackgroundTask
 
 
 _EDITOR_STATIC_EN = {
@@ -146,7 +151,7 @@ _EDITOR_STATIC_EN = {
     "重做": "Redo",
     "查找替换": "Find & replace",
     "导入字幕…": "Import subtitles…",
-    "导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销": "Import an existing SRT into this editor for review; undo with Ctrl+Z",
+    "导入已有 SRT 字幕到当前编辑器继续校对，可用 Ctrl+Z 撤销": "Import an SRT, VTT, ASS/SSA, LRC or JSON subtitle into this editor; undo with Ctrl+Z",
     "一键修复": "Auto-fix",
     "自动修复空字幕、行首标点、超宽换行、时间重叠、过短/过长与阅读速度问题（可撤销）": "Automatically fix empty cues, leading punctuation, overwide lines, overlaps, durations and reading speed (undoable)",
     "同步更新 TXT 稿（如存在）": "Also update TXT transcript (if present)",
@@ -236,6 +241,136 @@ for _zh, _en in _EDITOR_STATIC_EN.items():
 def _short_text(text: str, limit: int = 60) -> str:
     compact = " ".join(str(text).split())
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
+
+
+class SubtitlePreviewOverlay(QWidget):
+    """叠在视频预览画面上的实时字幕层，按 ASS 模板绘制描边、阴影与安全区。"""
+
+    def __init__(self, parent: QWidget, *, style_id: str = "classic"):
+        super().__init__(parent)
+        self.setObjectName("subtitlePreviewOverlay")
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self._cues: list[Cue] = []
+        self._starts: list[int] = []
+        self._position_ms = 0
+        self._active_index = -1
+        self._style = STYLE_BY_ID.get(style_id, STYLE_TEMPLATES[0])
+        self._show_safe_area = False
+        parent.installEventFilter(self)
+        self._sync_geometry()
+
+    def _sync_geometry(self) -> None:
+        parent = self.parentWidget()
+        if parent is not None:
+            self.setGeometry(parent.rect())
+            self.raise_()
+
+    def eventFilter(self, watched, event) -> bool:  # noqa: N802
+        if watched is self.parentWidget() and event.type() in (QEvent.Type.Resize, QEvent.Type.Show):
+            self._sync_geometry()
+        return False
+
+    @property
+    def active_text(self) -> str:
+        return self._cues[self._active_index].text if 0 <= self._active_index < len(self._cues) else ""
+
+    @property
+    def style_id(self) -> str:
+        return self._style.template_id
+
+    def set_cues(self, cues: list[Cue]) -> None:
+        self._cues = list(cues)
+        self._starts = [cue.start_ms for cue in cues]
+        old = self._active_index
+        self._active_index = self._cue_at(self._position_ms)
+        if old != self._active_index or self.isVisible():
+            self.update()
+
+    def set_position(self, position_ms: int) -> None:
+        self._position_ms = max(0, int(position_ms))
+        active = self._cue_at(self._position_ms)
+        if active != self._active_index:
+            self._active_index = active
+            self.update()
+
+    def set_style_id(self, style_id: str) -> None:
+        style = STYLE_BY_ID.get(style_id)
+        if style is not None and style != self._style:
+            self._style = style
+            self.update()
+
+    def set_show_safe_area(self, checked: bool) -> None:
+        value = bool(checked)
+        if value != self._show_safe_area:
+            self._show_safe_area = value
+            self.update()
+
+    def set_overlay_visible(self, visible: bool) -> None:
+        self.setVisible(bool(visible))
+
+    def _cue_at(self, position_ms: int) -> int:
+        idx = bisect.bisect_right(self._starts, position_ms) - 1
+        if 0 <= idx < len(self._cues) and self._cues[idx].start_ms <= position_ms < self._cues[idx].end_ms:
+            return idx
+        return -1
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        if self._active_index < 0 or self.width() <= 0 or self.height() <= 0:
+            return
+        width, height = float(self.width()), float(self.height())
+        style = self._style
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
+        if self._show_safe_area:
+            pen = QPen(QColor(111, 231, 192, 155), 1, Qt.PenStyle.DashLine)
+            p.setPen(pen)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+            safe = QRectF(width * 0.05, height * 0.08, width * 0.90, height * 0.84)
+            p.drawRoundedRect(safe, 6, 6)
+
+        scale = min(width / max(1, style.play_res_x), height / max(1, style.play_res_y))
+        pixel_size = max(11, int(round(style.font_size * scale)))
+        margin_l = max(8.0, style.margin_l * width / max(1, style.play_res_x))
+        margin_r = max(8.0, style.margin_r * width / max(1, style.play_res_x))
+        margin_v = max(8.0, style.margin_v * height / max(1, style.play_res_y))
+        rect = QRectF(margin_l, margin_v, max(10.0, width - margin_l - margin_r), max(10.0, height - margin_v * 2))
+        text = self._cues[self._active_index].text.replace("\r\n", "\n").replace("\r", "\n")
+        if style.alignment in (1, 2, 3):
+            vertical = Qt.AlignmentFlag.AlignBottom
+        elif style.alignment in (4, 5, 6):
+            vertical = Qt.AlignmentFlag.AlignVCenter
+        else:
+            vertical = Qt.AlignmentFlag.AlignTop
+        horizontal = Qt.AlignmentFlag.AlignLeft if style.alignment in (1, 4, 7) else (
+            Qt.AlignmentFlag.AlignRight if style.alignment in (3, 6, 9) else Qt.AlignmentFlag.AlignHCenter
+        )
+        flags = int(vertical | horizontal) | int(Qt.TextFlag.TextWordWrap)
+        # QPainter.drawText 的 flags 是 int；保留单词换行并让双语多行字幕自动缩小以完整显示。
+        while pixel_size > 10:
+            font = QFont(style.font_name)
+            font.setPixelSize(pixel_size)
+            font.setBold(bool(style.bold))
+            metrics = QFontMetrics(font)
+            needed = metrics.boundingRect(rect.toRect(), flags, text)
+            if needed.height() <= rect.height() + 1:
+                break
+            pixel_size -= 1
+        p.setFont(font)
+        outline = max(1, min(5, int(round(style.outline * max(0.45, scale)))))
+        shadow = max(0, min(5, int(round(style.shadow * max(0.6, scale)))))
+        if shadow:
+            p.setPen(QColor(style.outline_color))
+            p.drawText(rect.adjusted(shadow, shadow, shadow, shadow), flags, text)
+        offsets = [(-outline, 0), (outline, 0), (0, -outline), (0, outline),
+                   (-outline, -outline), (outline, -outline), (-outline, outline), (outline, outline)]
+        p.setPen(QColor(style.outline_color))
+        for dx, dy in offsets:
+            p.drawText(rect.adjusted(dx, dy, dx, dy), flags, text)
+        p.setPen(QColor(style.primary_color))
+        p.drawText(rect, flags, text)
+        p.end()
 
 
 class CueTextEdit(QPlainTextEdit):
@@ -939,7 +1074,7 @@ class FindReplaceDialog(QDialog):
 class ExportDialog(QDialog):
     """选择导出格式、ASS/SSA 样式模板与目标文件。"""
 
-    def __init__(self, parent: QWidget | None, srt_path: Path):
+    def __init__(self, parent: QWidget | None, srt_path: Path, *, style_id: str = "classic"):
         super().__init__(parent)
         self.setWindowTitle("导出字幕")
         self.setModal(True)
@@ -964,6 +1099,7 @@ class ExportDialog(QDialog):
         self.style_combo.setObjectName("exportCombo")
         for style in STYLE_TEMPLATES:
             self.style_combo.addItem(style.label, style.template_id)
+        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData(style_id)))
         form.addRow("ASS / SSA 样式", self.style_combo)
         root.addLayout(form)
         self.style_desc = QLabel()
@@ -1082,6 +1218,7 @@ class SubtitleEditorDialog(QDialog):
         media_tools=None,
         create_txt: bool = False,
         sync_txt_default: bool = True,
+        project_path: str | os.PathLike | None = None,
     ):
         super().__init__(parent)
         self.setObjectName("subtitleEditor")
@@ -1106,8 +1243,36 @@ class SubtitleEditorDialog(QDialog):
         self._media_tools = media_tools
         self._create_txt = bool(create_txt)
         self._sync_txt_default = bool(sync_txt_default)
+        self._project_path = Path(project_path).expanduser().resolve() if project_path else None
+        self._preview_style_id = "classic"
+        self._translation_cache = TranslationCache()
+        self._last_word_alignment_payload: dict | None = None
+        self._project_title = self.srt_path.stem
+        project_snapshot = None
+        if self._project_path is not None:
+            try:
+                project_snapshot = load_project_snapshot(self._project_path)
+            except SubtitleProjectError as exc:
+                raise SubtitleEditError(str(exc)) from exc
+            self._preview_style_id = project_snapshot.preview_style_id if project_snapshot.preview_style_id in STYLE_BY_ID else "classic"
+            self._translation_cache = TranslationCache(project_snapshot.translation_cache)
+            self._last_word_alignment_payload = project_snapshot.word_alignment
+            self._project_title = project_snapshot.title or self.srt_path.stem
         self._is_new_file = not self.srt_path.exists()
-        if self._is_new_file:
+        if project_snapshot is not None:
+            if self._is_new_file:
+                self._base_mtime_ns = 0
+                self._base_size = 0
+            else:
+                try:
+                    stat = self.srt_path.stat()
+                    self._base_mtime_ns = int(stat.st_mtime_ns)
+                    self._base_size = int(stat.st_size)
+                except OSError:
+                    self._base_mtime_ns = 0
+                    self._base_size = 0
+            file_cues = list(project_snapshot.cues)
+        elif self._is_new_file:
             self._base_mtime_ns = 0
             self._base_size = 0
             file_cues: list[Cue] = []
@@ -1123,7 +1288,7 @@ class SubtitleEditorDialog(QDialog):
         self.cues: list[Cue] = list(file_cues)
         self._saved_cues = tuple(file_cues)
         self._recovered_draft = False
-        draft = load_editor_draft(self.draft_dir, self.srt_path)
+        draft = None if project_snapshot is not None else load_editor_draft(self.draft_dir, self.srt_path)
         if draft is not None and draft.cues != tuple(file_cues):
             restore = draft_restore
             if restore is None:
@@ -1141,6 +1306,16 @@ class SubtitleEditorDialog(QDialog):
                 self._recovered_draft = True
             else:
                 delete_editor_draft(self.draft_dir, self.srt_path)
+                draft = None
+        if draft is not None:
+            if draft.preview_style_id in STYLE_BY_ID:
+                self._preview_style_id = draft.preview_style_id
+            if draft.translation_cache:
+                self._translation_cache.merge_entries(draft.translation_cache)
+            if draft.word_alignment is not None:
+                self._last_word_alignment_payload = draft.word_alignment
+        if project_snapshot is None:
+            self._load_local_translation_cache()
         self._last_text_edit: tuple[int, float] | None = None
         self._updating_table = False
         self._updating_timeline_scroll = False
@@ -1160,6 +1335,10 @@ class SubtitleEditorDialog(QDialog):
         self._wave_worker: WaveformWorker | None = None
         self._wave_cache_dir = self.draft_dir.parent / "waveform_cache"
         self._wave_signature: tuple[int, int] | None = None
+        self._background_task: BackgroundTask | None = None
+        self._background_kind = ""
+        self._close_after_cancel = False
+        self._preview_overlay: SubtitlePreviewOverlay | None = None
         self.was_saved = False
         self.saved_count = len(self.cues)
 
@@ -1195,6 +1374,18 @@ class SubtitleEditorDialog(QDialog):
         file_label.setObjectName("editorFileLabel")
         file_label.setToolTip(str(self.srt_path))
         header.addWidget(file_label)
+        self.btn_open_project = QPushButton(tr("打开项目", "Open project"))
+        self.btn_open_project.setProperty("class", "editorTool")
+        self.btn_open_project.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_open_project.setToolTip(tr("打开 .fvproj 项目文件并恢复字幕、样式、翻译缓存与对齐结果", "Open a .fvproj project and restore subtitles, style, translation cache and alignment"))
+        self.btn_open_project.clicked.connect(self._open_project_dialog)
+        header.addWidget(self.btn_open_project)
+        self.btn_save_project = QPushButton(tr("保存项目", "Save project"))
+        self.btn_save_project.setProperty("class", "editorTool")
+        self.btn_save_project.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_save_project.setToolTip(tr("保存为 .fvproj 项目文件（Ctrl+Shift+S）", "Save as a .fvproj project file (Ctrl+Shift+S)"))
+        self.btn_save_project.clicked.connect(self._save_project_dialog)
+        header.addWidget(self.btn_save_project)
         header.addStretch(1)
         self.count_label = QLabel()
         self.count_label.setObjectName("editorCountLabel")
@@ -1268,6 +1459,28 @@ class SubtitleEditorDialog(QDialog):
         tool_row.addWidget(word_note)
         root.addLayout(tool_row)
 
+        self.task_panel = QFrame()
+        self.task_panel.setObjectName("taskProgressPanel")
+        task_row = QHBoxLayout(self.task_panel)
+        task_row.setContentsMargins(2, 0, 2, 0)
+        task_row.setSpacing(8)
+        self.task_label = QLabel()
+        self.task_label.setObjectName("editorHint")
+        task_row.addWidget(self.task_label)
+        self.task_progress = QProgressBar()
+        self.task_progress.setObjectName("editorTaskProgress")
+        self.task_progress.setRange(0, 100)
+        self.task_progress.setValue(0)
+        self.task_progress.setTextVisible(True)
+        task_row.addWidget(self.task_progress, 1)
+        self.btn_cancel_task = QPushButton(tr("取消任务", "Cancel task"))
+        self.btn_cancel_task.setProperty("class", "editorTool")
+        self.btn_cancel_task.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.btn_cancel_task.clicked.connect(self._cancel_background_task)
+        task_row.addWidget(self.btn_cancel_task)
+        self.task_panel.setVisible(False)
+        root.addWidget(self.task_panel)
+
         self.btn_add.clicked.connect(self._add_cue)
         self.btn_delete.clicked.connect(self._delete_cue)
         self.btn_split.clicked.connect(self._split_selected_cue)
@@ -1288,8 +1501,10 @@ class SubtitleEditorDialog(QDialog):
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         splitter.setChildrenCollapsible(False)
-        splitter.addWidget(self._build_preview_panel(is_video=is_video, enable_media=enable_media))
-        splitter.addWidget(self._build_edit_panel())
+        self.preview_panel = self._build_preview_panel(is_video=is_video, enable_media=enable_media)
+        self.edit_panel = self._build_edit_panel()
+        splitter.addWidget(self.preview_panel)
+        splitter.addWidget(self.edit_panel)
         splitter.setStretchFactor(0, 5)
         splitter.setStretchFactor(1, 4)
         splitter.setSizes([670, 540])
@@ -1492,11 +1707,38 @@ class SubtitleEditorDialog(QDialog):
         self.auto_pause_check.toggled.connect(self._on_auto_pause_toggled)
         self.volume_slider.valueChanged.connect(self._on_volume_changed)
 
+        preview_row = QHBoxLayout()
+        preview_row.setSpacing(6)
+        preview_caption = QLabel(tr("画面字幕预览", "On-video preview"))
+        preview_caption.setObjectName("editorHint")
+        preview_row.addWidget(preview_caption)
+        self.preview_style_combo = QComboBox()
+        self.preview_style_combo.setObjectName("exportCombo")
+        for style in STYLE_TEMPLATES:
+            self.preview_style_combo.addItem(tr(style.label), style.template_id)
+        self.preview_style_combo.setCurrentIndex(max(0, self.preview_style_combo.findData(self._preview_style_id)))
+        preview_row.addWidget(self.preview_style_combo)
+        self.preview_overlay_check = QCheckBox(tr("显示字幕", "Show subtitles"))
+        self.preview_overlay_check.setChecked(True)
+        self.preview_overlay_check.setToolTip(tr("在视频画面上实时叠加当前字幕", "Overlay the active subtitle on the video preview in real time"))
+        preview_row.addWidget(self.preview_overlay_check)
+        self.preview_safe_area_check = QCheckBox(tr("安全区", "Safe area"))
+        self.preview_safe_area_check.setToolTip(tr("显示标题安全区参考线", "Show title-safe guide lines"))
+        preview_row.addWidget(self.preview_safe_area_check)
+        preview_row.addStretch(1)
+        lay.addLayout(preview_row)
+
         hint = QLabel("点击字幕跳转预览 · 下方全宽时间轴显示音频波形，可拖动字幕边界 · Ctrl+Space 播放/暂停")
         hint.setObjectName("editorHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
 
+        self._preview_overlay = SubtitlePreviewOverlay(self.video_frame, style_id=self._preview_style_id)
+        self._preview_overlay.set_cues(self.cues)
+        self._preview_overlay.set_overlay_visible(True)
+        self.preview_style_combo.currentIndexChanged.connect(self._on_preview_style_changed)
+        self.preview_overlay_check.toggled.connect(self._preview_overlay.set_overlay_visible)
+        self.preview_safe_area_check.toggled.connect(self._preview_overlay.set_show_safe_area)
         self._init_player(enable_media=enable_media and _MEDIA_AVAILABLE)
         return panel
 
@@ -1603,7 +1845,23 @@ class SubtitleEditorDialog(QDialog):
         lay.addWidget(self.text_edit)
         self.quality_label = QLabel()
         self.quality_label.setObjectName("editorQualityLabel")
-        lay.addWidget(self.quality_label)
+        quality_row = QHBoxLayout()
+        quality_row.setSpacing(5)
+        quality_row.addWidget(self.quality_label)
+        quality_row.addStretch(1)
+        self.btn_prev_issue = QPushButton(tr("上一问题", "Previous issue"))
+        self.btn_next_issue = QPushButton(tr("下一问题", "Next issue"))
+        for btn, tip in (
+            (self.btn_prev_issue, tr("跳到上一条有质量问题的字幕（Shift+F8）", "Jump to the previous subtitle with a quality issue (Shift+F8)")),
+            (self.btn_next_issue, tr("跳到下一条有质量问题的字幕（F8）", "Jump to the next subtitle with a quality issue (F8)")),
+        ):
+            btn.setProperty("class", "editorTool")
+            btn.setCursor(Qt.CursorShape.PointingHandCursor)
+            btn.setToolTip(tip)
+            quality_row.addWidget(btn)
+        self.btn_prev_issue.clicked.connect(lambda: self._go_to_adjacent_issue(-1))
+        self.btn_next_issue.clicked.connect(lambda: self._go_to_adjacent_issue(1))
+        lay.addLayout(quality_row)
         self.issue_label = QLabel()
         self.issue_label.setObjectName("editorIssueLabel")
         self.issue_label.setWordWrap(True)
@@ -1624,6 +1882,9 @@ class SubtitleEditorDialog(QDialog):
             ("Ctrl+Space", self._toggle_play),
             ("Ctrl+F", self._open_find_replace),
             ("Ctrl+E", self._open_export_dialog),
+            ("Ctrl+Shift+S", self._save_project_dialog),
+            ("F8", lambda: self._go_to_adjacent_issue(1)),
+            ("Shift+F8", lambda: self._go_to_adjacent_issue(-1)),
         ):
             shortcut = QShortcut(QKeySequence(sequence), self)
             shortcut.activated.connect(slot)
@@ -1692,9 +1953,14 @@ class SubtitleEditorDialog(QDialog):
                 save_editor_draft(
                     self.draft_dir, self.srt_path, self.cues,
                     base_mtime_ns=self._base_mtime_ns, base_size=self._base_size,
+                    preview_style_id=self._preview_style_id,
+                    translation_cache=self._translation_cache.to_entries(),
+                    word_alignment=self._last_word_alignment_payload,
                 )
             except OSError:
                 pass
+            if self._project_path is not None:
+                self._persist_project_quietly()
         elif self._draft_path.exists():
             delete_editor_draft(self.draft_dir, self.srt_path)
 
@@ -1742,23 +2008,31 @@ class SubtitleEditorDialog(QDialog):
     def _sync_actions(self) -> None:
         rows = self._selected_rows()
         row = rows[0] if len(rows) == 1 else -1
-        self.btn_delete.setEnabled(bool(rows))
-        self.btn_merge.setEnabled(0 <= row < len(self.cues) - 1)
+        busy = self._background_task is not None
+        self.btn_delete.setEnabled(bool(rows) and not busy)
+        self.btn_merge.setEnabled(0 <= row < len(self.cues) - 1 and not busy)
         cue = self.cues[row] if row >= 0 else None
         can_split = cue is not None and cue.start_ms < self._position_ms < cue.end_ms and len("".join(cue.text.split())) >= 2
-        self.btn_split.setEnabled(can_split)
-        self.btn_undo.setEnabled(self._history.can_undo)
-        self.btn_redo.setEnabled(self._history.can_redo)
-        self.btn_save.setEnabled(self._dirty)
-        self.btn_add.setEnabled(not (self._video_duration_ms > 0 and self._position_ms >= self._video_duration_ms))
+        self.btn_split.setEnabled(can_split and not busy)
+        self.btn_undo.setEnabled(self._history.can_undo and not busy)
+        self.btn_redo.setEnabled(self._history.can_redo and not busy)
+        self.btn_save.setEnabled(self._dirty and not busy)
+        self.btn_add.setEnabled(not busy and not (self._video_duration_ms > 0 and self._position_ms >= self._video_duration_ms))
         for btn in (self.btn_batch_left, self.btn_batch_right, self.btn_extend, self.btn_shrink, self.btn_batch_delete):
-            btn.setEnabled(bool(rows))
+            btn.setEnabled(bool(rows) and not busy)
         media_ready = self.media_path is not None and self.media_path.is_file()
-        self.btn_translate.setEnabled(bool(self.cues))
-        self.btn_word_align.setEnabled(bool(self.cues) and self._energy_envelope is not None)
+        self.btn_translate.setEnabled(bool(self.cues) and not busy)
+        self.btn_word_align.setEnabled(bool(self.cues) and self._energy_envelope is not None and not busy)
         self.btn_burn.setEnabled(
-            bool(self.cues) and self._is_video and media_ready and self._video_duration_ms > 0
+            not busy and bool(self.cues) and self._is_video and media_ready and self._video_duration_ms > 0
         )
+        self.btn_video_edit.setEnabled(not busy)
+        self.btn_export.setEnabled(not busy)
+        self.btn_open_project.setEnabled(not busy)
+        self.btn_save_project.setEnabled(not busy)
+        issue_total = sum(1 for group in getattr(self, "_quality_issues", []) if group)
+        self.btn_prev_issue.setEnabled(issue_total > 0)
+        self.btn_next_issue.setEnabled(issue_total > 0)
         selected_text = tr(" · 已选 {count} 条", " · {count} selected", count=len(rows)) if len(rows) > 1 else ""
         self.count_label.setText(tr("{count} 条字幕{selected}", "{count} subtitles{selected}", count=len(self.cues), selected=selected_text))
         self.list_label.setText(tr("字幕列表 · {count} 条{selected}", "Subtitle list · {count} cues{selected}", count=len(self.cues), selected=selected_text))
@@ -1863,6 +2137,9 @@ class SubtitleEditorDialog(QDialog):
         self.time_slider.setValue(min(self._position_ms, max(1, duration)))
         self.time_slider.blockSignals(False)
         self.timeline.set_cues(self.cues, duration)
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_cues(self.cues)
+            self._preview_overlay.set_position(self._position_ms)
         if selected is None:
             rows = previous_rows
         elif isinstance(selected, int):
@@ -1921,6 +2198,34 @@ class SubtitleEditorDialog(QDialog):
             style.unpolish(self.issue_label)
             style.polish(self.issue_label)
         self.issue_label.update()
+
+    def _go_to_adjacent_issue(self, direction: int) -> bool:
+        """F8 / Shift+F8：按源字幕顺序循环定位下一条或上一条质量问题。"""
+        issues = getattr(self, "_quality_issues", [])
+        n = len(self.cues)
+        bad_count = sum(1 for group in issues[:n] if group)
+        if n <= 0 or bad_count <= 0:
+            self._set_status(tr("质量检查没有发现需要定位的问题", "Quality check found no issues to navigate"), tone="muted")
+            return False
+        current = self._selected_index()
+        step = 1 if int(direction) >= 0 else -1
+        if 0 <= current < n:
+            candidates = [(current + step * k) % n for k in range(1, n + 1)]
+        else:
+            start = 0 if step > 0 else n - 1
+            candidates = [(start + step * k) % n for k in range(n)]
+        target = next((idx for idx in candidates if idx < len(issues) and issues[idx]), -1)
+        if target < 0:
+            return False
+        self._reveal_source_row(target)
+        self._select_row(target, scroll=True)
+        self._seek_to(self.cues[target].start_ms)
+        self._set_status(tr(
+            "质量问题：第 {index} 条字幕（{count} 项）· 共 {total} 条有质量问题",
+            "Quality issue: subtitle {index} ({count} items) · {total} subtitles with issues",
+            index=target + 1, count=len(issues[target]), total=bad_count,
+        ), tone="warn")
+        return True
 
     def _select_row(self, row: int, *, scroll: bool = True) -> None:
         if not (0 <= row < len(self.cues)):
@@ -2007,6 +2312,8 @@ class SubtitleEditorDialog(QDialog):
             self.time_slider.setValue(min(self._position_ms, max(1, duration)))
             self.time_slider.blockSignals(False)
         self.timeline.set_position(self._position_ms)
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_position(self._position_ms)
         self.time_label.setText(f"{format_timecode(self._position_ms)} / {format_timecode(duration)}")
         self._update_active_index(scroll=self._player is not None and self._player.playbackState() == QMediaPlayer.PlaybackState.PlayingState)
         self._sync_actions()
@@ -2093,6 +2400,8 @@ class SubtitleEditorDialog(QDialog):
         )
 
     def _commit_boundary_drag(self, index: int, start_ms: int, end_ms: int) -> None:
+        if self._background_task is not None:
+            return
         if not (0 <= index < len(self.cues)):
             return
         old = self.cues[index]
@@ -2191,6 +2500,15 @@ class SubtitleEditorDialog(QDialog):
         if self._audio is not None:
             self._audio.setVolume(max(0.0, min(1.0, value / 100.0)))
 
+    def _on_preview_style_changed(self, *_args) -> None:
+        style_id = str(self.preview_style_combo.currentData() or "classic")
+        if style_id not in STYLE_BY_ID:
+            return
+        self._preview_style_id = style_id
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_style_id(style_id)
+        self._persist_project_quietly()
+
     def _on_loop_toggled(self, checked: bool) -> None:
         if not checked:
             self._loop_index = -1
@@ -2274,6 +2592,8 @@ class SubtitleEditorDialog(QDialog):
         self._seek_to(self.cues[source].start_ms)
 
     def _apply_time_edit(self, row: int, col: int, text: str) -> bool:
+        if self._background_task is not None:
+            return False
         if not (0 <= row < len(self.cues)) or col not in (1, 2):
             return False
         old = self.cues[row]
@@ -2303,6 +2623,8 @@ class SubtitleEditorDialog(QDialog):
         self._commit_undo()
         self._update_dirty_state()
         self._table_model.refresh_row(row)
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_cues(self.cues)
         self._refresh_quality()
         self._apply_table_filter(preserve_selection=True)
         self._seek_to(new_cue.start_ms)
@@ -2310,6 +2632,8 @@ class SubtitleEditorDialog(QDialog):
         return True
 
     def _on_text_changed(self) -> None:
+        if self._background_task is not None:
+            return
         if self._loading_text:
             return
         row = self._selected_index()
@@ -2325,6 +2649,8 @@ class SubtitleEditorDialog(QDialog):
         self._search_index.update(self.cues)
         self._table_model.refresh_row(row)
         self.timeline.set_cues(self.cues, self._timeline_duration())
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_cues(self.cues)
         self._refresh_quality()
         self._update_dirty_state()
 
@@ -2516,6 +2842,8 @@ class SubtitleEditorDialog(QDialog):
         self._set_status(tr("已与下一条合并，可在下方调整文本与时间", "Merged with the next subtitle; adjust its text and timing below"), tone="warn")
 
     def _undo(self) -> None:
+        if self._background_task is not None:
+            return
         result = self._history.undo(self.cues)
         if result is None:
             return
@@ -2530,6 +2858,8 @@ class SubtitleEditorDialog(QDialog):
         self._set_status(tr("已撤销", "Undone"), tone="warn" if self._dirty else "muted")
 
     def _redo(self) -> None:
+        if self._background_task is not None:
+            return
         result = self._history.redo(self.cues)
         if result is None:
             return
@@ -2547,7 +2877,11 @@ class SubtitleEditorDialog(QDialog):
     def _import_subtitle_file(self) -> None:
         start_dir = str(self.srt_path.parent)
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("导入已有字幕"), start_dir, tr("SRT 字幕 (*.srt);;所有文件 (*)"),
+            self, tr("导入已有字幕"), start_dir,
+            tr(
+                "支持的字幕 (*.srt *.vtt *.ass *.ssa *.lrc *.json);;SRT 字幕 (*.srt);;WebVTT 字幕 (*.vtt);;ASS / SSA 字幕 (*.ass *.ssa);;LRC 歌词 (*.lrc);;JSON 字幕 (*.json);;所有文件 (*)",
+                "Supported subtitles (*.srt *.vtt *.ass *.ssa *.lrc *.json);;SRT subtitles (*.srt);;WebVTT (*.vtt);;ASS / SSA (*.ass *.ssa);;LRC lyrics (*.lrc);;JSON subtitles (*.json);;All files (*)",
+            ),
         )
         if path:
             self._import_subtitle_path(path)
@@ -2555,10 +2889,8 @@ class SubtitleEditorDialog(QDialog):
     def _import_subtitle_path(self, path: str | os.PathLike) -> bool:
         source = Path(path)
         try:
-            imported = parse_srt(source.read_text(encoding="utf-8-sig"))
-            if not imported:
-                raise SubtitleEditError(tr("字幕文件中没有可导入的字幕条目", "The subtitle file contains no importable cues"))
-        except (OSError, UnicodeError, SubtitleEditError) as exc:
+            imported = load_subtitle_file(source)
+        except (SubtitleEditError, OSError, UnicodeError, ValueError) as exc:
             show_warning(
                 self, tr("无法导入字幕", "Could not import subtitles"),
                 tr("读取字幕文件失败：\n{error}", "Could not read the subtitle file:\n{error}", error=localize_core_error(exc)),
@@ -2585,6 +2917,8 @@ class SubtitleEditorDialog(QDialog):
         return True
 
     def _open_find_replace(self) -> None:
+        if self._background_task is not None:
+            return
         if self._find_dialog is None:
             self._find_dialog = FindReplaceDialog(self)
             self._find_dialog.findNext.connect(self._find_next)
@@ -2619,6 +2953,8 @@ class SubtitleEditorDialog(QDialog):
         return False
 
     def _replace_current(self, needle: str, replacement: str) -> bool:
+        if self._background_task is not None:
+            return False
         needle = str(needle)
         if not needle:
             self._set_status(tr("请输入要查找的文字", "Enter text to find"), tone="danger")
@@ -2638,6 +2974,8 @@ class SubtitleEditorDialog(QDialog):
         return True
 
     def _replace_all(self, needle: str, replacement: str) -> int:
+        if self._background_task is not None:
+            return 0
         needle = str(needle)
         if not needle:
             self._set_status(tr("请输入要查找的文字", "Enter text to find"), tone="danger")
@@ -2655,6 +2993,275 @@ class SubtitleEditorDialog(QDialog):
         self._set_status(tr("已替换 {count} 处文本", "Replaced {count} occurrences", count=total), tone="warn")
         return total
 
+    # ------------------------------------------------------ background tasks
+    def _start_background_task(
+        self,
+        kind: str,
+        label: str,
+        job,
+        on_success,
+        *,
+        on_cache_update=None,
+    ) -> bool:
+        if self._background_task is not None:
+            self._set_status(tr("已有后台任务正在运行", "Another background task is already running"), tone="warn")
+            return False
+        task = BackgroundTask(job, self)
+        self._background_task = task
+        self._background_kind = kind
+        self._close_after_cancel = False
+        task.progressChanged.connect(self._on_background_progress)
+        task.succeeded.connect(lambda result, handler=on_success: self._on_background_succeeded(result, handler))
+        task.failed.connect(self._on_background_failed)
+        task.cancelled.connect(self._on_background_cancelled)
+        if on_cache_update is not None:
+            task.cacheUpdated.connect(on_cache_update)
+        self.task_label.setText(label)
+        self.task_progress.setValue(0)
+        self.btn_cancel_task.setEnabled(True)
+        self.task_panel.setVisible(True)
+        self.edit_panel.setEnabled(False)
+        self.timeline.setEnabled(False)
+        self._sync_actions()
+        task.start()
+        return True
+
+    def _finish_background_task(self) -> None:
+        task = self._background_task
+        if task is not None and task.isRunning():
+            task.wait(1000)
+        if task is not None:
+            if task.isRunning():
+                task.finished.connect(task.deleteLater)
+            else:
+                task.deleteLater()
+        self._background_task = None
+        self._background_kind = ""
+        self.task_panel.setVisible(False)
+        self.edit_panel.setEnabled(True)
+        self.timeline.setEnabled(True)
+        self.btn_cancel_task.setEnabled(True)
+        self._sync_actions()
+        if self._close_after_cancel:
+            self._close_after_cancel = False
+            QTimer.singleShot(0, self.close)
+
+    def _on_background_progress(self, value: int) -> None:
+        self.task_progress.setValue(int(value))
+        kind = self._background_kind
+        if kind == "burn":
+            text = tr("正在烧录字幕 {percent}%", "Burning subtitles {percent}%", percent=value)
+        elif kind == "trim":
+            text = tr("正在剪辑视频 {percent}%", "Trimming video {percent}%", percent=value)
+        else:
+            text = tr("正在翻译字幕 {percent}%", "Translating subtitles {percent}%", percent=value)
+        self.task_label.setText(text)
+
+    def _on_background_succeeded(self, result, handler) -> None:
+        kind = self._background_kind
+        self._finish_background_task()
+        handler(result)
+
+    def _on_background_failed(self, message: str) -> None:
+        kind = self._background_kind
+        self._finish_background_task()
+        detail = redact_text(message, limit=260)
+        if kind == "burn":
+            self._set_status(tr("字幕烧录失败：{error}", "Subtitle burn failed: {error}", error=detail), tone="danger")
+        elif kind == "trim":
+            self._set_status(tr("视频剪辑失败：{error}", "Video trim failed: {error}", error=detail), tone="danger")
+        elif len(self._translation_cache):
+            self._set_status(tr(
+                "翻译失败：{error}；已完成批次已缓存（{count} 条），重试只处理未完成部分",
+                "Translation failed: {error}; completed batches are cached ({count} entries), so retry only processes unfinished text",
+                error=detail, count=len(self._translation_cache),
+            ), tone="danger")
+        else:
+            self._set_status(tr("翻译失败：{error}", "Translation failed: {error}", error=detail), tone="danger")
+
+    def _on_background_cancelled(self) -> None:
+        kind = self._background_kind
+        self._finish_background_task()
+        if kind == "burn":
+            self._set_status(tr("已取消字幕烧录，临时文件已清理", "Subtitle burn cancelled; temporary files were cleaned up"), tone="warn")
+        elif kind == "trim":
+            self._set_status(tr("已取消视频剪辑，临时文件已清理", "Video trim cancelled; temporary files were cleaned up"), tone="warn")
+        else:
+            self._set_status(tr(
+                "已取消翻译；已完成批次已缓存，可再次开始以继续未完成部分",
+                "Translation cancelled; completed batches remain cached and starting again will continue unfinished text",
+            ), tone="warn")
+
+    def _cancel_background_task(self) -> None:
+        task = self._background_task
+        if task is None:
+            return
+        task.cancel()
+        self.btn_cancel_task.setEnabled(False)
+        self.task_label.setText(tr(
+            "正在取消；当前已发出的 API 请求会先结束并缓存结果…",
+            "Cancelling; the current API request will finish and be cached first…",
+        ) if self._background_kind == "translate" else tr("正在取消并清理临时文件…", "Cancelling and cleaning up temporary files…"))
+        self._set_status(tr("正在取消后台任务…", "Cancelling background task…"), tone="warn")
+
+    def _on_translation_cache_updated(self, entries: object) -> None:
+        self._translation_cache.merge_entries(entries)
+        self._persist_project_quietly()
+        self._persist_local_translation_cache()
+        try:
+            save_editor_draft(
+                self.draft_dir, self.srt_path, self.cues,
+                base_mtime_ns=self._base_mtime_ns, base_size=self._base_size,
+                preview_style_id=self._preview_style_id,
+                translation_cache=self._translation_cache.to_entries(),
+                word_alignment=self._last_word_alignment_payload,
+            )
+        except OSError:
+            pass
+
+    def _local_translation_cache_path(self) -> Path:
+        return self._draft_path.with_suffix(".translations.json")
+
+    def _load_local_translation_cache(self) -> None:
+        path = self._local_translation_cache_path()
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError, json.JSONDecodeError):
+            return
+        entries = data.get("entries") if isinstance(data, dict) else data
+        self._translation_cache.merge_entries(entries)
+
+    def _persist_local_translation_cache(self) -> None:
+        entries = self._translation_cache.to_entries()
+        if not entries:
+            return
+        path = self._local_translation_cache_path()
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp = path.with_suffix(path.suffix + ".tmp")
+            temp.write_text(json.dumps({"version": 1, "entries": entries}, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(temp, path)
+        except OSError:
+            pass
+
+    # ------------------------------------------------------- project files
+    def _project_snapshot(self) -> ProjectSnapshot:
+        return ProjectSnapshot(
+            cues=tuple(self.cues),
+            title=self._project_title or self.srt_path.stem,
+            style_id=self._preview_style_id,
+            preview_style_id=self._preview_style_id,
+            translation_cache=tuple(self._translation_cache.to_entries()),
+            word_alignment=self._last_word_alignment_payload,
+            metadata={
+                "srt_path": str(self.srt_path),
+                "media_path": str(self.media_path) if self.media_path is not None else "",
+                "max_line_chars": int(self.max_line_chars),
+                "app": "FrameVoice",
+            },
+        )
+
+    def _save_project_to(self, path: str | os.PathLike, *, announce: bool = True) -> bool:
+        target = Path(path).expanduser()
+        if not target.suffix:
+            target = target.with_suffix(".fvproj")
+        try:
+            saved = save_project_snapshot(target, self._project_snapshot())
+        except (OSError, SubtitleProjectError, ValueError) as exc:
+            self._set_status(tr("项目保存失败：{error}", "Could not save project: {error}", error=redact_text(localize_core_error(exc), limit=180)), tone="danger")
+            return False
+        self._project_path = saved
+        if announce:
+            self._set_status(tr(
+                "项目已保存：{path} · {cues} 条字幕 · {cache} 条译文缓存",
+                "Project saved: {path} · {cues} subtitles · {cache} cached translations",
+                path=saved, cues=len(self.cues), cache=len(self._translation_cache),
+            ), tone="success")
+        return True
+
+    def _save_project_dialog(self) -> bool:
+        if self._background_task is not None and self._background_task.isRunning():
+            self._set_status(tr("后台任务正在运行，完成或取消后再保存项目", "A background task is running; finish or cancel it before saving the project"), tone="danger")
+            return False
+        if self._project_path is not None:
+            return self._save_project_to(self._project_path)
+        default = self.srt_path.with_suffix(".fvproj")
+        raw, _ = QFileDialog.getSaveFileName(
+            self, tr("保存字幕项目", "Save subtitle project"), str(default),
+            tr("FrameVoice 项目 (*.fvproj);;所有文件 (*)", "FrameVoice project (*.fvproj);;All files (*)"),
+        )
+        if not raw:
+            return False
+        target = Path(raw)
+        if not target.suffix:
+            target = target.with_suffix(".fvproj")
+        if target.exists() and target.resolve() != (self._project_path.resolve() if self._project_path else None):
+            if not ask_confirm(
+                self, tr("覆盖已有项目", "Overwrite existing project"),
+                tr("项目文件已存在：\n{path}\n\n是否覆盖？", "The project file already exists:\n{path}\n\nOverwrite it?", path=target),
+                confirm_text=tr("覆盖保存", "Overwrite"), cancel_text=tr("取消", "Cancel"),
+            ):
+                return False
+        return self._save_project_to(target)
+
+    def _open_project_dialog(self) -> bool:
+        if self._background_task is not None and self._background_task.isRunning():
+            self._set_status(tr("后台任务正在运行，完成或取消后再打开项目", "A background task is running; finish or cancel it before opening a project"), tone="danger")
+            return False
+        default = self._project_path or self.srt_path.with_suffix(".fvproj")
+        raw, _ = QFileDialog.getOpenFileName(
+            self, tr("打开字幕项目", "Open subtitle project"), str(default.parent),
+            tr("FrameVoice 项目 (*.fvproj);;所有文件 (*)", "FrameVoice project (*.fvproj);;All files (*)"),
+        )
+        return self._open_project_path(raw) if raw else False
+
+    def _open_project_path(self, path: str | os.PathLike) -> bool:
+        source = Path(path)
+        try:
+            snapshot = load_project_snapshot(source)
+        except (SubtitleProjectError, OSError) as exc:
+            show_warning(self, tr("无法打开项目", "Could not open project"), redact_text(localize_core_error(exc), limit=240))
+            return False
+        if self.cues or self._dirty:
+            if not ask_confirm(
+                self, tr("打开项目", "Open project"),
+                tr(
+                    "打开项目「{name}」会替换当前编辑器中的 {count} 条字幕。当前字幕文件在保存前不会被修改，是否继续？",
+                    "Opening project “{name}” will replace the {count} subtitles currently in the editor. The current subtitle file is not changed unless you save it. Continue?",
+                    name=source.name, count=len(self.cues),
+                ),
+                confirm_text=tr("打开项目", "Open project"), cancel_text=tr("取消", "Cancel"),
+            ):
+                return False
+        self._project_path = source.expanduser().resolve()
+        self._project_title = snapshot.title or source.stem
+        self._preview_style_id = snapshot.preview_style_id if snapshot.preview_style_id in STYLE_BY_ID else "classic"
+        self._translation_cache = TranslationCache(snapshot.translation_cache)
+        self._last_word_alignment_payload = snapshot.word_alignment
+        self.cues = list(snapshot.cues)
+        self._saved_cues = tuple(self.cues)
+        self._dirty = False
+        self._recovered_draft = False
+        self._history.clear()
+        delete_editor_draft(self.draft_dir, self.srt_path)
+        self.preview_style_combo.blockSignals(True)
+        self.preview_style_combo.setCurrentIndex(max(0, self.preview_style_combo.findData(self._preview_style_id)))
+        self.preview_style_combo.blockSignals(False)
+        if self._preview_overlay is not None:
+            self._preview_overlay.set_style_id(self._preview_style_id)
+        self._refresh_table(selected=0 if self.cues else -1)
+        self._update_dirty_state()
+        self._set_status(tr(
+            "已打开项目：{name} · {cues} 条字幕 · {cache} 条译文缓存",
+            "Project opened: {name} · {cues} subtitles · {cache} cached translations",
+            name=source.name, cues=len(self.cues), cache=len(self._translation_cache),
+        ), tone="success")
+        return True
+
+    def _persist_project_quietly(self) -> None:
+        if self._project_path is not None:
+            self._save_project_to(self._project_path, announce=False)
+
     # ------------------------------------------------------ subtitle tools
     def _open_burn_dialog(self) -> None:
         if self.media_path is None or not self.media_path.is_file():
@@ -2666,7 +3273,7 @@ class SubtitleEditorDialog(QDialog):
         if not self.cues:
             self._set_status(tr("还没有字幕可烧录", "There are no subtitles to burn yet"), tone="danger")
             return
-        dialog = BurnSubtitleDialog(self, self.media_path)
+        dialog = BurnSubtitleDialog(self, self.media_path, style_id=self._preview_style_id)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
             return
@@ -2691,29 +3298,30 @@ class SubtitleEditorDialog(QDialog):
             self._set_status(tr("还没有字幕可烧录", "There are no subtitles to burn yet"), tone="danger")
             return False
         target = Path(path)
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.setEnabled(False)
-        self._set_status(tr("正在把字幕烧录进视频，请稍候…", "Burning subtitles into the video, please wait…"), tone="warn")
-        QApplication.processEvents()
-        try:
-            result = burn_subtitles(
-                self.media_path, target, self.cues,
-                style_id=style_id, title=self.srt_path.stem, tools=self._media_tools,
+        source = self.media_path
+        snapshot_cues = list(self.cues)
+        title = self.srt_path.stem
+        tools = self._media_tools
+
+        def job(_task, cancel_event, report_progress):
+            return burn_subtitles(
+                source, target, snapshot_cues,
+                style_id=style_id, title=title, tools=tools,
+                progress=report_progress, cancel_event=cancel_event,
             )
-        except Exception as exc:
-            self._set_status(tr("字幕烧录失败：{error}", "Subtitle burn failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
-            return False
-        finally:
-            self.setEnabled(True)
-            QApplication.restoreOverrideCursor()
-        style = STYLE_BY_ID.get(result.style_id)
-        style_label = tr("（{style}）", " ({style})", style=tr(style.label)) if style is not None else ""
-        self._set_status(tr(
-            "字幕烧录完成{style}：{path} · {count} 条字幕",
-            "Subtitle burn complete{style}: {path} · {count} subtitles",
-            style=style_label, path=result.output_path, count=result.cue_count,
-        ), tone="success")
-        return True
+
+        def succeeded(result) -> None:
+            style = STYLE_BY_ID.get(result.style_id)
+            style_label = tr("（{style}）", " ({style})", style=tr(style.label)) if style is not None else ""
+            self._set_status(tr(
+                "字幕烧录完成{style}：{path} · {count} 条字幕",
+                "Subtitle burn complete{style}: {path} · {count} subtitles",
+                style=style_label, path=result.output_path, count=result.cue_count,
+            ), tone="success")
+
+        return self._start_background_task(
+            "burn", tr("正在准备烧录字幕…", "Preparing to burn subtitles…"), job, succeeded,
+        )
 
     def _open_translate_dialog(self) -> None:
         if not self.cues:
@@ -2728,67 +3336,65 @@ class SubtitleEditorDialog(QDialog):
         if options is not None:
             self._translate_subtitles(options)
 
-    def _translate_subtitles(self, options, *, api_key: str | None = None) -> int:
-        """翻译弹窗的可测试入口；只有文字会发送到用户配置的接口。"""
+    def _translate_subtitles(self, options, *, api_key: str | None = None) -> bool:
+        """在后台线程翻译；缓存按成功批次落盘，取消/失败后可只续译未完成文本。"""
         if not self.cues:
             self._set_status(tr("还没有字幕可翻译", "There are no subtitles to translate yet"), tone="danger")
-            return 0
+            return False
         if api_key is None:
             api_key, _source = SettingsStore().get_api_key()
         if not api_key:
             self._set_status(tr("翻译需要 API Key，请先在右上角“设置”中配置", "Translation needs an API Key; configure one in Settings at the top right first"), tone="danger")
-            return 0
+            return False
         previous_rows = self._selected_rows()
         rows = previous_rows if options.selected_only else list(range(len(self.cues)))
         if not rows:
             self._set_status(tr("没有选中可翻译的字幕", "No subtitles are selected for translation"), tone="danger")
-            return 0
+            return False
         source_cues = [self.cues[i] for i in rows]
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self.setEnabled(False)
+        key = str(api_key)
 
-        def report_progress(done: int, total: int) -> None:
-            self._set_status(tr(
-                "正在翻译字幕：已完成 {done} / {total} 条（仅发送字幕文字）…",
-                "Translating subtitles: {done} / {total} complete (text only)…",
-                done=done, total=total,
-            ), tone="warn")
-            QApplication.processEvents()
+        def job(task, cancel_event, report_progress):
+            worker_cache = TranslationCache(self._translation_cache.to_entries())
 
-        self._set_status(tr("正在翻译 {count} 条字幕（仅发送字幕文字）…", "Translating {count} subtitles (text only)…", count=len(rows)), tone="warn")
-        QApplication.processEvents()
-        try:
+            def progress(done: int, total: int) -> None:
+                report_progress(round(done * 100.0 / total) if total else 100)
+
+            def cache_changed(cache: TranslationCache) -> None:
+                task.cacheUpdated.emit(cache.to_entries())
+
             translated = translate_cues(
-                source_cues,
-                target_language=options.target_language,
-                api_key=str(api_key),
-                mode=options.mode,
-                progress=report_progress,
+                source_cues, target_language=options.target_language, api_key=key,
+                mode=options.mode, progress=progress, cache=worker_cache,
+                on_cache_update=cache_changed, cancel_event=cancel_event,
             )
             if len(translated) != len(rows):
                 raise TranslationError(tr("翻译结果数量与请求不一致，未应用任何修改", "Translation result count did not match the request; no changes were applied"))
-        except TranslationError as exc:
-            self._set_status(tr("翻译失败：{error}", "Translation failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
-            return 0
-        except Exception as exc:
-            self._set_status(tr("翻译失败：{error}", "Translation failed: {error}", error=redact_text(exc, limit=180)), tone="danger")
-            return 0
-        finally:
-            self.setEnabled(True)
-            QApplication.restoreOverrideCursor()
-        self._record_undo()
-        for index, cue in zip(rows, translated):
-            self.cues[index] = cue
-        self._commit_undo()
-        self._update_dirty_state()
-        selected_after = rows if options.selected_only else previous_rows
-        self._refresh_table(selected=selected_after)
-        if options.mode == "bilingual":
-            status = tr("已生成双语字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} bilingual subtitles (Ctrl+Z to undo)", count=len(rows))
-        else:
-            status = tr("已生成译文字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} translated subtitles (Ctrl+Z to undo)", count=len(rows))
-        self._set_status(status, tone="warn")
-        return len(rows)
+            return {"translated": translated, "cache_entries": worker_cache.to_entries()}
+
+        def succeeded(payload) -> None:
+            translated = payload["translated"]
+            self._translation_cache.merge_entries(payload.get("cache_entries", ()))
+            self._persist_local_translation_cache()
+            self._record_undo()
+            for index, cue in zip(rows, translated):
+                self.cues[index] = cue
+            self._commit_undo()
+            self._update_dirty_state()
+            selected_after = rows if options.selected_only else previous_rows
+            self._refresh_table(selected=selected_after)
+            self._persist_project_quietly()
+            if options.mode == "bilingual":
+                status = tr("已生成双语字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} bilingual subtitles (Ctrl+Z to undo)", count=len(rows))
+            else:
+                status = tr("已生成译文字幕 {count} 条（Ctrl+Z 可撤销）", "Generated {count} translated subtitles (Ctrl+Z to undo)", count=len(rows))
+            self._set_status(status, tone="warn")
+
+        return self._start_background_task(
+            "translate",
+            tr("正在翻译 {count} 条字幕（仅发送字幕文字）…", "Translating {count} subtitles (text only)…", count=len(rows)),
+            job, succeeded, on_cache_update=self._on_translation_cache_updated,
+        )
 
     def _open_word_alignment_export(self) -> None:
         if not self.cues:
@@ -2821,6 +3427,8 @@ class SubtitleEditorDialog(QDialog):
         word_count = sum(len(item.words) for item in alignments)
         snapped = sum(item.snapped_boundaries for item in alignments)
         self._last_word_alignment_path = Path(path)
+        self._last_word_alignment_payload = word_alignment_payload(self.cues, alignments)
+        self._persist_project_quietly()
         if snapped:
             self._set_status(tr(
                 "已导出逐词近似对齐：{count} 个词/字，其中 {snapped} 个边界吸附到音频能量低谷 · {path}",
@@ -2862,41 +3470,46 @@ class SubtitleEditorDialog(QDialog):
                 confirm_text=tr("覆盖导出", "Overwrite and export"), cancel_text=tr("取消"),
             ):
                 return
-        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-        self._set_status(tr("正在剪辑视频，请稍候…", "Trimming video, please wait…"), tone="warn")
-        QApplication.processEvents()
-        try:
-            result = edit_video(
-                self.media_path, options.output_path,
+        source = self.media_path
+        snapshot_cues = list(self.cues)
+        tools = self._media_tools
+
+        def job(_task, cancel_event, report_progress):
+            return edit_video(
+                source, options.output_path,
                 options.start_ms, options.end_ms,
                 delete=options.delete, mode=options.mode,
-                cues=self.cues, tools=self._media_tools,
+                cues=snapshot_cues, tools=tools,
+                progress=report_progress, cancel_event=cancel_event,
             )
-        except Exception as exc:
-            self._set_status(tr("视频剪辑失败：{error}", "Video trim failed: {error}", error=exc), tone="danger")
-            return
-        finally:
-            QApplication.restoreOverrideCursor()
-        srt_note = ""
-        if options.save_subtitles:
-            srt_out = options.output_path.with_suffix(".srt")
-            try:
-                save_srt_file(srt_out, result.cues)
-                srt_note = tr("，字幕 {count} 条已同步", ", {count} subtitle cues synced", count=len(result.cues))
-            except Exception as exc:
-                self._set_status(tr("视频已导出，但字幕保存失败：{error}", "Video exported, but saving subtitles failed: {error}", error=exc), tone="danger")
-                return
-        action = tr("删除区间并拼接", "delete range and join") if options.delete else tr("片段导出", "clip export")
-        self._set_status(tr(
-            "视频剪辑完成（{action}）：{path}{note}", "Video trim complete ({action}): {path}{note}",
-            action=action, path=result.output_path, note=srt_note,
-        ), tone="success")
+
+        def succeeded(result) -> None:
+            srt_note = ""
+            if options.save_subtitles:
+                srt_out = options.output_path.with_suffix(".srt")
+                try:
+                    save_srt_file(srt_out, result.cues)
+                    srt_note = tr("，字幕 {count} 条已同步", ", {count} subtitle cues synced", count=len(result.cues))
+                except Exception as exc:
+                    self._set_status(tr("视频已导出，但字幕保存失败：{error}", "Video exported, but saving subtitles failed: {error}", error=exc), tone="danger")
+                    return
+            action = tr("删除区间并拼接", "delete range and join") if options.delete else tr("片段导出", "clip export")
+            self._set_status(tr(
+                "视频剪辑完成（{action}）：{path}{note}", "Video trim complete ({action}): {path}{note}",
+                action=action, path=result.output_path, note=srt_note,
+            ), tone="success")
+
+        self._start_background_task(
+            "trim", tr("正在准备剪辑视频…", "Preparing to trim video…"), job, succeeded,
+        )
 
     def _open_export_dialog(self) -> None:
+        if self._background_task is not None:
+            return
         if not self.cues:
             self._set_status(tr("还没有字幕可导出", "There are no subtitles to export yet"), tone="danger")
             return
-        dialog = ExportDialog(self, self.srt_path)
+        dialog = ExportDialog(self, self.srt_path, style_id=self._preview_style_id)
         if dialog.exec() != QDialog.DialogCode.Accepted:
             dialog.deleteLater()
             return
@@ -2934,6 +3547,8 @@ class SubtitleEditorDialog(QDialog):
         return True
 
     def _save(self) -> bool:
+        if self._background_task is not None:
+            return False
         if self._is_new_file and not self.cues:
             self._set_status(tr("至少添加或导入一条字幕后才能保存", "Add or import at least one subtitle before saving"), tone="danger")
             return False
@@ -2959,6 +3574,7 @@ class SubtitleEditorDialog(QDialog):
         self.saved.emit(str(self.srt_path), count)
         note = tr("（TXT 稿已同步）", " (TXT transcript synced)") if txt is not None and txt.is_file() else ""
         self._set_status(tr("已保存 · {count} 条字幕{note}", "Saved · {count} subtitles{note}", count=count, note=note), tone="success")
+        self._persist_project_quietly()
         self._sync_actions()
         return True
 
@@ -2986,11 +3602,36 @@ class SubtitleEditorDialog(QDialog):
         )
 
     def reject(self) -> None:
+        if self._background_task is not None:
+            if not self._close_after_cancel and ask_confirm(
+                self, tr("后台任务仍在运行", "Background task still running"),
+                tr(
+                    "后台任务仍在运行。现在关闭会先取消任务并清理临时文件，确定取消并关闭吗？",
+                    "A background task is still running. Closing now will cancel it and clean up temporary files. Cancel the task and close?",
+                ),
+                confirm_text=tr("取消任务并关闭", "Cancel task and close"), cancel_text=tr("继续等待", "Keep waiting"),
+            ):
+                self._close_after_cancel = True
+                self._cancel_background_task()
+            return
         if self._confirm_discard():
             self._cleanup_after_close()
             super().reject()
 
     def closeEvent(self, event) -> None:  # noqa: N802
+        if self._background_task is not None:
+            if not self._close_after_cancel and ask_confirm(
+                self, tr("后台任务仍在运行", "Background task still running"),
+                tr(
+                    "后台任务仍在运行。现在关闭会先取消任务并清理临时文件，确定取消并关闭吗？",
+                    "A background task is still running. Closing now will cancel it and clean up temporary files. Cancel the task and close?",
+                ),
+                confirm_text=tr("取消任务并关闭", "Cancel task and close"), cancel_text=tr("继续等待", "Keep waiting"),
+            ):
+                self._close_after_cancel = True
+                self._cancel_background_task()
+            event.ignore()
+            return
         if self._confirm_discard():
             self._cleanup_after_close()
             event.accept()

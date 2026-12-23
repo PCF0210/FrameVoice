@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
 import socket
+import threading
+import time
 import urllib.error
 import urllib.request
 from typing import Callable, Sequence
@@ -44,6 +47,81 @@ def _language_name(value: str) -> str | None:
 
 class TranslationError(Exception):
     """翻译请求、响应或校验失败；消息不包含密钥与请求头。"""
+
+
+class TranslationCancelled(TranslationError):
+    """用户取消了后续批次；已经完成的请求仍会保留在缓存中。"""
+
+
+class TranslationCache:
+    """本地译文缓存：按模型、目标语言和原文精确匹配，不保存 API Key 或请求头。"""
+
+    def __init__(self, entries: object = None):
+        self._entries: dict[str, dict[str, object]] = {}
+        if entries is not None:
+            self.merge_entries(entries)
+
+    @staticmethod
+    def make_key(source_text: str, target_language: str, model: str) -> str:
+        payload = json.dumps([str(model), str(target_language), str(source_text)], ensure_ascii=False, separators=(",", ":"))
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def get(self, source_text: str, target_language: str, model: str) -> str | None:
+        entry = self._entries.get(self.make_key(source_text, target_language, model))
+        if not isinstance(entry, dict):
+            return None
+        translated = entry.get("translated_text")
+        return str(translated) if isinstance(translated, str) and translated else None
+
+    def put(self, source_text: str, translated_text: str, target_language: str, model: str) -> str:
+        key = self.make_key(source_text, target_language, model)
+        self._entries[key] = {
+            "cache_key": key,
+            "source_text": str(source_text),
+            "translated_text": str(translated_text),
+            "target_language": str(target_language),
+            "model": str(model),
+            "updated_at": time.time(),
+        }
+        return key
+
+    def merge_entries(self, entries: object) -> None:
+        if isinstance(entries, dict):
+            values = entries.values()
+        elif isinstance(entries, (list, tuple)):
+            values = entries
+        else:
+            return
+        for entry in values:
+            if not isinstance(entry, dict):
+                continue
+            try:
+                source = str(entry["source_text"])
+                translated = str(entry["translated_text"])
+                target = str(entry["target_language"])
+                model = str(entry["model"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            if not translated:
+                continue
+            key = self.make_key(source, target, model)
+            self._entries[key] = {
+                "cache_key": key,
+                "source_text": source,
+                "translated_text": translated,
+                "target_language": target,
+                "model": model,
+                "updated_at": float(entry.get("updated_at") or 0.0),
+            }
+
+    def to_entries(self) -> list[dict[str, object]]:
+        return [dict(item) for item in sorted(self._entries.values(), key=lambda item: float(item.get("updated_at") or 0.0))]
+
+    def clear(self) -> None:
+        self._entries.clear()
+
+    def __len__(self) -> int:
+        return len(self._entries)
 
 
 def get_translation_endpoint() -> str:
@@ -234,36 +312,74 @@ def translate_cues(
     model: str | None = None,
     timeout: float = 60.0,
     progress: Callable[[int, int], None] | None = None,
+    cache: TranslationCache | None = None,
+    on_cache_update: Callable[[TranslationCache], None] | None = None,
+    cancel_event: threading.Event | None = None,
 ) -> list[Cue]:
-    """按批次翻译字幕并保留原起止时间；mode=bilingual 时保留原文并追加译文。"""
+    """按批次翻译并保留时间；支持去重、持久化缓存、进度回调和批次间取消。
+
+    每次成功批次立即写入 cache，并触发 on_cache_update；若后续批次失败或被取消，
+    已产生费用的译文仍会保留，下次只请求未命中缓存的文本。
+    """
     if mode not in {"replace", "bilingual"}:
         raise ValueError("mode 只能是 replace 或 bilingual")
-    if _language_name(target_language) is None:
+    language_name = _language_name(target_language)
+    if language_name is None:
         raise TranslationError(tr("不支持的翻译目标语言：{language}", "Unsupported translation target language: {language}", language=target_language))
+    canonical_target = next(key for key, _label, name in TARGET_LANGUAGES if name == language_name)
     cue_list = list(cues)
     if not cue_list:
         return []
     size = max(1, min(50, int(batch_size)))
     result = list(cue_list)
-    translated_count = 0
-    for start in range(0, len(cue_list), size):
-        batch = cue_list[start : start + size]
-        indexes = [start + i for i, cue in enumerate(batch) if str(cue.text).strip()]
-        if not indexes:
+    resolved_model = str(model or "").strip() or get_translation_model()
+    processed = 0
+    pending: dict[str, list[int]] = {}
+
+    def apply(index: int, translated: str) -> None:
+        cue = cue_list[index]
+        text = translated if mode == "replace" else f"{cue.text.rstrip()}\n{translated}"
+        result[index] = Cue(cue.start_ms, cue.end_ms, text)
+
+    for index, cue in enumerate(cue_list):
+        source_text = str(cue.text)
+        if not source_text.strip():
             continue
+        cached = cache.get(source_text, canonical_target, resolved_model) if cache is not None else None
+        if cached is not None:
+            apply(index, cached)
+            processed += 1
+        else:
+            pending.setdefault(source_text, []).append(index)
+    if progress is not None and processed:
+        progress(processed, len(cue_list))
+
+    missing = list(pending)
+    if missing and cancel_event is not None and cancel_event.is_set():
+        raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+    for start in range(0, len(missing), size):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+        chunk = missing[start : start + size]
         translations = request_translations(
-            [str(cue_list[i].text) for i in indexes],
+            chunk,
             target_language=target_language,
             api_key=api_key,
             endpoint=endpoint,
-            model=model,
+            model=resolved_model,
             timeout=timeout,
         )
-        for index, translated in zip(indexes, translations):
-            cue = cue_list[index]
-            text = translated if mode == "replace" else f"{cue.text.rstrip()}\n{translated}"
-            result[index] = Cue(cue.start_ms, cue.end_ms, text)
-            translated_count += 1
+        for source_text, translated in zip(chunk, translations):
+            if cache is not None:
+                cache.put(source_text, translated, canonical_target, resolved_model)
+            indexes = pending[source_text]
+            for index in indexes:
+                apply(index, translated)
+            processed += len(indexes)
+        if cache is not None and on_cache_update is not None:
+            on_cache_update(cache)
         if progress is not None:
-            progress(min(start + len(batch), len(cue_list)), len(cue_list))
+            progress(processed, len(cue_list))
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
     return result

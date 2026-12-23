@@ -5,6 +5,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import re
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -66,6 +67,8 @@ EXPORT_FORMATS: tuple[tuple[str, str, str], ...] = (
     ("lrc", "LRC 时间标签 / 歌词 (*.lrc)", ".lrc"),
     ("json", "JSON 结构化数据 (*.json)", ".json"),
 )
+
+IMPORT_SUFFIXES: tuple[str, ...] = (".srt", ".vtt", ".ass", ".ssa", ".lrc", ".json")
 
 
 def _color_to_ass(hex_color: str) -> str:
@@ -215,6 +218,230 @@ def build_json(cues: list[Cue], *, title: str = "", style_id: str = "") -> str:
         ],
     }
     return json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+
+
+def _clock_parts_to_ms(hours: int, minutes: int, seconds: int, fraction: str) -> int:
+    digits = re.sub(r"\D", "", fraction or "")[:3].ljust(3, "0")
+    return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(digits or 0)
+
+
+def _parse_web_timestamp(raw: str) -> int:
+    token = raw.strip().split()[0] if raw.strip() else ""
+    match = re.match(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$", token)
+    if not match:
+        raise SubtitleEditError(f"无效的时间码：{raw.strip()[:60]}")
+    hours = int(match.group(1) or 0)
+    return _clock_parts_to_ms(hours, int(match.group(2)), int(match.group(3)), match.group(4) or "0")
+
+
+def _validate_imported(cues: list[Cue]) -> list[Cue]:
+    if not cues:
+        raise SubtitleEditError("字幕文件中没有可导入的字幕条目")
+    cues.sort(key=lambda cue: (cue.start_ms, cue.end_ms))
+    validate_cues(cues)
+    return cues
+
+
+def parse_vtt(text: str) -> list[Cue]:
+    """解析 WebVTT：支持可选 cue id、时间设置、HTML 实体与基础标签清理。"""
+    normalized = str(text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    if not normalized.lstrip().startswith("WEBVTT"):
+        raise SubtitleEditError("不是有效的 WebVTT 字幕文件")
+    blocks = re.split(r"\n[ \t]*\n+", normalized.strip())
+    cues: list[Cue] = []
+    for block in blocks[1:]:
+        lines = block.split("\n")
+        if not lines or lines[0].strip().startswith(("NOTE", "STYLE", "REGION")):
+            continue
+        timing_idx = next((i for i, line in enumerate(lines) if "-->" in line), -1)
+        if timing_idx < 0:
+            continue
+        left, right = lines[timing_idx].split("-->", 1)
+        start = _parse_web_timestamp(left)
+        end = _parse_web_timestamp(right)
+        body_lines = lines[timing_idx + 1 :]
+        cleaned: list[str] = []
+        for line in body_lines:
+            plain = html.unescape(re.sub(r"<[^>]*>", "", line)).strip()
+            if plain:
+                cleaned.append(plain)
+        body = "\n".join(cleaned)
+        if not body:
+            continue
+        cues.append(Cue(start, end, body))
+    return _validate_imported(cues)
+
+
+def _parse_ass_timestamp(raw: str) -> int:
+    match = re.match(r"^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$", raw.strip())
+    if not match:
+        raise SubtitleEditError(f"无效的 ASS/SSA 时间码：{raw.strip()[:60]}")
+    fraction = match.group(4)
+    # ASS/SSA 标准精度是百分之一秒；也接受毫秒以便处理非标准文件。
+    if len(fraction) == 2:
+        fraction = fraction + "0"
+    elif len(fraction) == 1:
+        fraction = fraction + "00"
+    return _clock_parts_to_ms(int(match.group(1)), int(match.group(2)), int(match.group(3)), fraction)
+
+
+def _unescape_ass_text(raw: str) -> str:
+    raw = re.sub(r"(?<!\\)\{[^}]*\}", "", raw)
+    out: list[str] = []
+    i = 0
+    while i < len(raw):
+        ch = raw[i]
+        if ch == "\\" and i + 1 < len(raw):
+            nxt = raw[i + 1]
+            if nxt in {"N", "n"}:
+                out.append("\n")
+            elif nxt == "h":
+                out.append(" ")
+            elif nxt in {"\\", "{", "}"}:
+                out.append(nxt)
+            else:
+                out.append(nxt)
+            i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out).strip("\n")
+
+
+def parse_ass(text: str, *, legacy: bool = False) -> list[Cue]:
+    """解析 ASS/SSA 的 Events 段；读取 Format 列顺序并保留基础换行转义。"""
+    normalized = str(text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    section = ""
+    columns = ["layer", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"] if not legacy else ["marked", "start", "end", "style", "name", "marginl", "marginr", "marginv", "effect", "text"]
+    cues: list[Cue] = []
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line or line.startswith((";", "!:")):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip().lower()
+            continue
+        if section != "events":
+            continue
+        if line.lower().startswith("format:"):
+            columns = [part.strip().lower() for part in line.split(":", 1)[1].split(",")]
+            continue
+        if not line.lower().startswith("dialogue:"):
+            continue
+        payload = line.split(":", 1)[1].lstrip()
+        fields = payload.split(",", max(0, len(columns) - 1))
+        if len(fields) != len(columns):
+            continue
+        record = dict(zip(columns, fields))
+        try:
+            start = _parse_ass_timestamp(record["start"])
+            end = _parse_ass_timestamp(record["end"])
+        except (KeyError, SubtitleEditError):
+            continue
+        body = _unescape_ass_text(record.get("text", ""))
+        if body.strip():
+            cues.append(Cue(start, end, body))
+    return _validate_imported(cues)
+
+
+def parse_lrc(text: str) -> list[Cue]:
+    """解析 LRC 时间标签；重复时间行合并为双语/多行字幕，结束时间取下一条开始。"""
+    normalized = str(text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    offset_ms = 0
+    offset_match = re.search(r"\[offset\s*:\s*([+-]?\d+)\]", normalized, re.IGNORECASE)
+    if offset_match:
+        offset_ms = int(offset_match.group(1))
+    tag_re = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+    collected: dict[int, list[str]] = {}
+    for raw_line in normalized.split("\n"):
+        line = raw_line.strip()
+        if not line:
+            continue
+        matches = list(tag_re.finditer(line))
+        if not matches or matches[0].start() != 0:
+            continue
+        text_part = tag_re.sub("", line)
+        text_part = re.sub(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>", "", text_part).strip()
+        if not text_part:
+            continue
+        for match in matches:
+            ms = _clock_parts_to_ms(0, int(match.group(1)), int(match.group(2)), match.group(3) or "0")
+            ms = max(0, ms + offset_ms)
+            bucket = collected.setdefault(ms, [])
+            if text_part not in bucket:
+                bucket.append(text_part)
+    if not collected:
+        raise SubtitleEditError("字幕文件中没有可导入的字幕条目")
+    ordered = sorted(collected.items())
+    cues: list[Cue] = []
+    for i, (start, lines) in enumerate(ordered):
+        end = ordered[i + 1][0] if i + 1 < len(ordered) else start + 3000
+        if end <= start:
+            continue
+        cues.append(Cue(start, end, "\n".join(lines)))
+    return _validate_imported(cues)
+
+
+def parse_json_subtitles(text: str) -> list[Cue]:
+    """导入 FrameVoice JSON 或通用 cues 数组；时间支持毫秒整数或时钟字符串。"""
+    try:
+        payload = json.loads(str(text).lstrip("\ufeff"))
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        raise SubtitleEditError(f"JSON 字幕解析失败：{exc}") from exc
+    raw_cues = payload.get("cues") if isinstance(payload, dict) else payload
+    if not isinstance(raw_cues, list):
+        raise SubtitleEditError("JSON 字幕缺少 cues 数组")
+    cues: list[Cue] = []
+    for idx, item in enumerate(raw_cues, start=1):
+        if not isinstance(item, dict):
+            raise SubtitleEditError(f"第 {idx} 条 JSON 字幕格式无效")
+        text_value = item.get("text")
+        if not isinstance(text_value, str) or not text_value.strip():
+            raise SubtitleEditError(f"第 {idx} 条 JSON 字幕文本为空")
+        try:
+            if "start_ms" in item and "end_ms" in item:
+                start, end = int(item["start_ms"]), int(item["end_ms"])
+            else:
+                start = _parse_web_timestamp(str(item["start"]))
+                end = _parse_web_timestamp(str(item["end"]))
+        except (KeyError, TypeError, ValueError, SubtitleEditError) as exc:
+            raise SubtitleEditError(f"第 {idx} 条 JSON 字幕时间格式无效") from exc
+        cues.append(Cue(start, end, text_value))
+    return _validate_imported(cues)
+
+
+def parse_subtitle_text(text: str, fmt: str) -> list[Cue]:
+    """按明确格式从文本导入字幕。"""
+    kind = str(fmt).lower().lstrip(".")
+    if kind == "srt":
+        from .subtitle_edit import parse_srt
+
+        cues = parse_srt(text)
+        return _validate_imported(cues)
+    if kind == "vtt":
+        return parse_vtt(text)
+    if kind == "ass":
+        return parse_ass(text, legacy=False)
+    if kind == "ssa":
+        return parse_ass(text, legacy=True)
+    if kind == "lrc":
+        return parse_lrc(text)
+    if kind == "json":
+        return parse_json_subtitles(text)
+    raise SubtitleEditError(f"不支持的字幕导入格式：{kind}")
+
+
+def load_subtitle_file(path: str | os.PathLike) -> list[Cue]:
+    """根据扩展名导入 SRT、VTT、ASS/SSA、LRC 或 FrameVoice JSON 字幕。"""
+    source = Path(path)
+    suffix = source.suffix.lower()
+    if suffix not in IMPORT_SUFFIXES:
+        raise SubtitleEditError(f"不支持的字幕导入格式：{suffix or '无扩展名'}")
+    try:
+        payload = source.read_text(encoding="utf-8-sig")
+    except (OSError, UnicodeError) as exc:
+        raise SubtitleEditError(f"读取字幕文件失败：{exc}") from exc
+    return parse_subtitle_text(payload, suffix.lstrip("."))
 
 
 def render_format(

@@ -33,7 +33,7 @@ class BurnOptions:
 class BurnSubtitleDialog(QDialog):
     """选择 ASS 样式与含硬字幕视频的保存位置。"""
 
-    def __init__(self, parent: QWidget | None, source_path: Path):
+    def __init__(self, parent: QWidget | None, source_path: Path, *, style_id: str = "classic"):
         super().__init__(parent)
         self.setWindowTitle(tr("烧录字幕到视频", "Burn subtitles into video"))
         self.setModal(True)
@@ -56,6 +56,7 @@ class BurnSubtitleDialog(QDialog):
         self.style_combo.setObjectName("exportCombo")
         for style in STYLE_TEMPLATES:
             self.style_combo.addItem(tr(style.label), style.template_id)
+        self.style_combo.setCurrentIndex(max(0, self.style_combo.findData(style_id)))
         form.addRow(tr("字幕样式", "Subtitle style"), self.style_combo)
         root.addLayout(form)
         self.style_desc = QLabel()

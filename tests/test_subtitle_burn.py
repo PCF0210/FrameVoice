@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import subprocess
+import threading
 
 import pytest
 
-from framevoice.core.media import MediaError, probe_media, resolve_tools
+from framevoice.core.media import MediaCancelled, MediaError, probe_media, resolve_tools
 from framevoice.core.subtitle_burn import burn_subtitles
 from framevoice.core.subtitles import Cue
 
@@ -42,12 +43,24 @@ def test_burn_subtitles_real_ffmpeg_renders_ass_into_exported_video(work_tmp):
         pytest.skip("FFmpeg sample generation failed")
 
     output = work_tmp / "烧录 输出.mp4"
+    cancel_event = threading.Event()
+    cancel_event.set()
+    cancelled_output = work_tmp / "cancelled.mp4"
+    with pytest.raises(MediaCancelled):
+        burn_subtitles(
+            source, cancelled_output, [Cue(100, 1000, "帧语")],
+            cancel_event=cancel_event,
+        )
+    assert not cancelled_output.exists()
+
+    progress_values: list[int] = []
     result = burn_subtitles(
         source,
         output,
         [Cue(100, 1000, "帧语 FrameVoice"), Cue(1000, 1150, "字幕烧录")],
         style_id="short_video",
         title="烧录测试",
+        progress=progress_values.append,
     )
     assert result.output_path == str(output.resolve())
     assert result.cue_count == 2 and result.style_id == "short_video"
@@ -56,6 +69,8 @@ def test_burn_subtitles_real_ffmpeg_renders_ass_into_exported_video(work_tmp):
     assert info.has_video and info.has_audio
     assert info.audio_codec == "aac"
     assert info.duration_ms >= 900
+    assert progress_values and progress_values[-1] == 100
+    assert all(0 <= value <= 100 for value in progress_values)
     codecs = subprocess.run(
         [tools.ffprobe, "-v", "error", "-show_entries", "stream=codec_name", "-of", "default=noprint_wrappers=1:nokey=1", str(output)],
         capture_output=True, timeout=20,

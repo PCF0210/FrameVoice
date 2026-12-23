@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import tempfile
+import threading
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .media import MediaError, MediaTools, _CREATE_NO_WINDOW, _decode, _last_meaningful_line, probe_media, resolve_tools
+from .ffmpeg_task import run_ffmpeg_process
+from .media import MediaError, MediaTools, probe_media, resolve_tools
 from .subtitle_formats import STYLE_BY_ID, build_ass
 from .subtitle_edit import SubtitleEditError
 from .subtitles import Cue
@@ -23,24 +24,20 @@ class BurnResult:
     style_id: str
 
 
-def _run_ffmpeg(args: list[str], *, cwd: str, timeout: float) -> None:
-    try:
-        proc = subprocess.run(
-            args,
-            cwd=cwd,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MediaError(tr("字幕烧录超时，可尝试缩短视频或降低输出分辨率", "Subtitle burn timed out; try a shorter video or a lower output resolution")) from exc
-    except OSError as exc:
-        raise MediaError(tr("无法启动 FFmpeg：{error}", "Could not start FFmpeg: {error}", error=exc)) from exc
-    if proc.returncode != 0:
-        detail = _last_meaningful_line(_decode(proc.stderr or b""))
-        raise MediaError(tr("字幕烧录失败：{detail}", "Subtitle burn failed: {detail}", detail=detail or tr("FFmpeg 未返回错误详情", "FFmpeg returned no error details")))
+def _run_ffmpeg(
+    args: list[str], *, cwd: str, timeout: float, duration_ms: int,
+    progress=None, cancel_event: threading.Event | None = None,
+) -> None:
+    run_ffmpeg_process(
+        args,
+        cwd=cwd,
+        timeout=timeout,
+        duration_ms=duration_ms,
+        progress=progress,
+        cancel_event=cancel_event,
+        failure_prefix=tr("字幕烧录失败", "Subtitle burn failed"),
+        timeout_message=tr("字幕烧录超时，可尝试缩短视频或降低输出分辨率", "Subtitle burn timed out; try a shorter video or a lower output resolution"),
+    )
 
 
 def burn_subtitles(
@@ -52,6 +49,8 @@ def burn_subtitles(
     title: str = "",
     tools: MediaTools | None = None,
     timeout: float | None = None,
+    progress=None,
+    cancel_event: threading.Event | None = None,
 ) -> BurnResult:
     """把当前字幕烧进视频；使用临时 ASS 与临时输出，成功后原子替换目标文件。"""
     src = Path(source).expanduser().resolve()
@@ -85,6 +84,7 @@ def burn_subtitles(
         Path(workdir, "burn.ass").write_text(ass_payload, encoding="utf-8", newline="\n")
         args = [
             tools.ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+            "-nostats", "-progress", "pipe:1",
             "-i", str(src),
             "-map", "0:v:0", "-map", "0:a:0?",
             "-vf", "ass=filename=burn.ass",
@@ -97,7 +97,10 @@ def burn_subtitles(
         if timeout is None:
             timeout = max(300.0, duration / 1000.0 * 8.0)
         try:
-            _run_ffmpeg(args, cwd=workdir, timeout=timeout)
+            _run_ffmpeg(
+                args, cwd=workdir, timeout=timeout, duration_ms=duration,
+                progress=progress, cancel_event=cancel_event,
+            )
             if not temp.is_file() or temp.stat().st_size <= 0:
                 raise MediaError(tr("字幕烧录完成但输出文件为空", "Subtitle burn finished but the output file is empty"))
             os.replace(temp, dst)
