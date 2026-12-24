@@ -42,19 +42,29 @@ _TOKEN_RE = re.compile(
 )
 
 
+_SPACE_WIDTH = 0.32
+# 字幕文本中字符高度重复（CJK 常用字、ASCII），按字符缓存宽度/权重/阅读单位，
+# 避免在 wrap_text / display_width / spoken_weight 的热循环里反复调用 unicodedata。
+_WIDTH_CACHE: dict[str, float] = {}
+_WEIGHT_CACHE: dict[str, float] = {}
+_READING_CACHE: dict[str, float] = {}
+_CACHE_LIMIT = 16384
+
+
+_WS_RUN_RE = re.compile(r"\s+")
+
+
 def normalize_whitespace(text: object) -> str:
-    return re.sub(r"\s+", " ", str(text)).strip()
+    return _WS_RUN_RE.sub(" ", str(text)).strip()
 
 
-def char_width(ch: str) -> float:
-    if not ch:
-        return 0.0
+def _compute_char_width(ch: str) -> float:
     if ch == "\t":
         return 0.5
     if unicodedata.combining(ch):
         return 0.0
     if ch.isspace():
-        return 0.32
+        return _SPACE_WIDTH
     if unicodedata.east_asian_width(ch) in ("W", "F"):
         return 1.0
     if ch.isascii():
@@ -64,8 +74,27 @@ def char_width(ch: str) -> float:
     return 0.4
 
 
+def char_width(ch: str) -> float:
+    if not ch:
+        return 0.0
+    cached = _WIDTH_CACHE.get(ch)
+    if cached is not None:
+        return cached
+    width = _compute_char_width(ch)
+    if len(_WIDTH_CACHE) < _CACHE_LIMIT:
+        _WIDTH_CACHE[ch] = width
+    return width
+
+
 def display_width(text: str) -> float:
-    return sum(char_width(ch) for ch in text)
+    cache = _WIDTH_CACHE
+    total = 0.0
+    for ch in text:
+        width = cache.get(ch)
+        if width is None:
+            width = char_width(ch)
+        total += width
+    return total
 
 
 def _split_long_token(token: str, max_units: float) -> list[str]:
@@ -121,6 +150,9 @@ def wrap_text(text: str, max_units: int) -> list[str]:
     s = normalize_whitespace(text)
     if not s:
         return []
+    # 常见情况：整段文字一行就放得下，无需正则分词与逐词试排。
+    if display_width(s) <= max_units + 1e-9:
+        return [s]
     lines: list[str] = []
     cur: list[str] = []
     cur_w = 0.0
@@ -132,7 +164,7 @@ def wrap_text(text: str, max_units: int) -> list[str]:
                 pending_space = True
             continue
         tw = display_width(tok)
-        space_w = char_width(" ") if pending_space and cur else 0.0
+        space_w = _SPACE_WIDTH if pending_space and cur else 0.0
         if cur and cur_w + space_w + tw > max_units + 1e-9:
             if all(c in _NO_LINE_START for c in tok):
                 # 尝试把前一个词/字带到下一行，避免标点落单且不超宽。
@@ -189,7 +221,7 @@ def wrap_text(text: str, max_units: int) -> list[str]:
 
         if pending_space and cur:
             cur.append(" ")
-            cur_w += char_width(" ")
+            cur_w += _SPACE_WIDTH
         pending_space = False
         cur.append(tok)
         cur_w += tw
@@ -230,12 +262,31 @@ def split_clauses(text: str) -> list[str]:
     start = 0
     i = 0
     n = len(s)
+    delims = _CLAUSE_DELIMS
+    closers = _CLOSERS
     while i < n:
-        if not _is_delimiter_boundary(s, i):
+        ch = s[i]
+        if ch not in delims:
+            i += 1
+            continue
+        # 内联 _is_delimiter_boundary：热循环里避免逐字符函数调用
+        prev = s[i - 1] if i > 0 else ""
+        nxt = s[i + 1] if i + 1 < n else ""
+        if ch in ",." and prev.isdigit() and nxt.isdigit():
+            i += 1
+            continue
+        if ch == ":":
+            if prev.isdigit() and nxt.isdigit():
+                i += 1
+                continue
+            if s.startswith("//", i + 1):
+                i += 1
+                continue
+        if ch == "." and not (i + 1 == n or nxt.isspace() or nxt in closers):
             i += 1
             continue
         j = i + 1
-        while j < n and (s[j] in _CLAUSE_DELIMS or s[j] in _CLOSERS):
+        while j < n and (s[j] in delims or s[j] in closers):
             j += 1
         part = s[start:j].strip()
         if part:
@@ -289,21 +340,60 @@ def unwrap_wrapped_lines(text: str) -> str:
     return out
 
 
+def _compute_char_weight(ch: str) -> float:
+    if ch.isspace():
+        return 0.05
+    if unicodedata.category(ch)[0] in ("P", "S"):
+        return 0.1
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 1.0
+    if ch.isalnum():
+        return 0.3
+    return 0.1
+
+
 def spoken_weight(text: str) -> float:
     """口播权重：CJK 字符 1，其他字母/数字约 0.3，空白与标点占少量。"""
+    cache = _WEIGHT_CACHE
     w = 0.0
     for ch in text:
-        if ch.isspace():
-            w += 0.05
-        elif unicodedata.category(ch)[0] in ("P", "S"):
-            w += 0.1
-        elif unicodedata.east_asian_width(ch) in ("W", "F"):
-            w += 1.0
-        elif ch.isalnum():
-            w += 0.3
-        else:
-            w += 0.1
+        weight = cache.get(ch)
+        if weight is None:
+            weight = _compute_char_weight(ch)
+            if len(_WEIGHT_CACHE) < _CACHE_LIMIT:
+                cache[ch] = weight
+        w += weight
     return max(w, 0.1)
+
+
+def reading_units(text: str) -> float:
+    """阅读速度单位：CJK 字符计 1，拉丁字母/数字计 0.5，空白与标点不计。"""
+    cache = _READING_CACHE
+    total = 0.0
+    for ch in text:
+        unit = cache.get(ch)
+        if unit is None:
+            if ch.isspace():
+                unit = 0.0
+            elif ch.isascii():
+                unit = 0.5 if ch.isalnum() else 0.0
+            elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
+                unit = 1.0
+            else:
+                unit = 0.0
+            if len(_READING_CACHE) < _CACHE_LIMIT:
+                cache[ch] = unit
+        total += unit
+    return total
+
+
+def _join_separator(left: str, right: str) -> str:
+    """smart_join 会插入的分隔符：空串或单个空格。"""
+    if left[-1] in _NO_SPACE_AFTER:
+        return " " if right[0].isascii() and right[0].isalnum() else ""
+    if right[0] in _NO_LINE_START:
+        return ""
+    return " "
 
 
 def layout_text_blocks(
@@ -317,14 +407,21 @@ def layout_text_blocks(
         raise ValueError("布局参数必须为正数")
     blocks: list[TextBlock] = []
     current: str | None = None
+    current_lines: list[str] = []
+    current_width = 0.0
 
     def flush_current() -> None:
-        nonlocal current
+        nonlocal current, current_lines, current_width
         if current is not None:
-            lines = wrap_text(current, max_line_units)
-            if lines:
-                blocks.append(TextBlock(text="\n".join(lines), weight=spoken_weight(current), raw_text=current))
+            if current_lines:
+                blocks.append(TextBlock(
+                    text="\n".join(current_lines),
+                    weight=spoken_weight(current),
+                    raw_text=current,
+                ))
             current = None
+            current_lines = []
+            current_width = 0.0
 
     for clause in split_clauses(text):
         lines = wrap_text(clause, max_line_units)
@@ -335,13 +432,30 @@ def layout_text_blocks(
                 continue
             if current is None:
                 current = clause
+                current_lines = lines
+                current_width = display_width(clause)
+                continue
+            clause_width = display_width(clause)
+            sep = _join_separator(current, clause)
+            sep_width = _SPACE_WIDTH if sep else 0.0
+            # 快速路径：两段拼起来总宽度仍不超过一行，无需再走一遍正则分词换行。
+            if len(current_lines) == 1 and current_width + sep_width + clause_width <= max_line_units + 1e-9:
+                candidate = current + sep + clause
+                current = candidate
+                current_lines = [candidate]
+                current_width += sep_width + clause_width
+                continue
+            candidate = current + sep + clause
+            merged_lines = wrap_text(candidate, max_line_units)
+            if len(merged_lines) <= max_lines:
+                current = candidate
+                current_lines = merged_lines
+                current_width += sep_width + clause_width
             else:
-                candidate = smart_join(current, clause)
-                if len(wrap_text(candidate, max_line_units)) <= max_lines:
-                    current = candidate
-                else:
-                    flush_current()
-                    current = clause
+                flush_current()
+                current = clause
+                current_lines = lines
+                current_width = clause_width
             continue
         # 单句本身就超长：先结束当前条，再把换行结果按 max_lines 分组。
         flush_current()

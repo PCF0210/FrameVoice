@@ -9,13 +9,21 @@ import hashlib
 import json
 import math
 import time
-import unicodedata
 from array import array
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .subtitles import Cue, build_plain_text, build_srt, display_width, layout_text_blocks, normalize_whitespace
+from .subtitles import (
+    Cue,
+    build_plain_text,
+    build_srt,
+    display_width,
+    format_srt_time,
+    layout_text_blocks,
+    normalize_whitespace,
+    reading_units,
+)
 
 _TIMESTAMP = r"(\d+):([0-5]?\d):([0-5]?\d)[,.](\d{1,3})"
 _TIMESTAMP_LINE_RE = re.compile(
@@ -184,8 +192,6 @@ def parse_timecode(text: str) -> int:
 
 
 def format_timecode(ms: int) -> str:
-    from .subtitles import format_srt_time
-
     return format_srt_time(int(ms))
 
 
@@ -258,7 +264,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
     finally:
         try:
             tmp.unlink(missing_ok=True)
-        except OSError:
+        except (OSError, SystemExit):
             pass
 
 
@@ -440,18 +446,9 @@ def _evaluate_cue_quality(
                     "warning", "too_long",
                     f"显示时间过长（{duration / 1000.0:.1f} 秒，建议不超过 {max_duration_ms / 1000.0:g} 秒）",
                 ))
-            cjk = 0
-            latin = 0
-            for ch in text:
-                if ch.isspace():
-                    continue
-                if ch.isascii() and ch.isalnum():
-                    latin += 1
-                elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
-                    cjk += 1
-            reading_units = cjk + latin * 0.5
-            if reading_units > 0:
-                speed = reading_units / (duration / 1000.0)
+            units = reading_units(text)
+            if units > 0:
+                speed = units / (duration / 1000.0)
                 if speed > max_reading_speed + 1e-9:
                     issues.append(SubtitleIssue(
                         "warning", "fast_reading",
@@ -550,52 +547,54 @@ class SubtitleQualityCache:
         self._error_counts: list[int] = []
         self._warning_counts: list[int] = []
         self.last_recomputed = 0
+        self.last_changed: tuple[int, ...] = ()
         self.error_count = 0
         self.warning_count = 0
+        self.issue_count = 0
 
     def update(self, cues: list[Cue], *, force: bool = False) -> list[tuple[SubtitleIssue, ...]]:
-        signatures: list[tuple[int, int, str, int]] = []
-        results: list[tuple[SubtitleIssue, ...]] = []
-        error_counts: list[int] = []
-        warning_counts: list[int] = []
-        errors_total = 0
-        warnings_total = 0
-        prev_end = -1
-        recomputed = 0
+        """增量更新：O(n) 轻量签名比较；只有签名变化的行才会重算并替换结果。"""
         old_sigs = self._signatures
-        old_results = self._results
-        old_errors = self._error_counts
-        old_warnings = self._warning_counts
-        # 第一遍快速比较签名，收集真正需要重算的条目
-        computed_sigs: list[tuple[int, int, str, int]] = []
-        prev_ends: list[int] = []
-        changed_indices: list[int] = []
-        prev_scan = -1
+        old_count = len(old_sigs)
+        n = len(cues)
+        signatures: list[tuple[int, int, str, int]] = []
+        # changed 记录 (行号, 该行签名中的 prev_end)，供原生批量调用与回退重算使用
+        changed: list[tuple[int, int]] = []
+        prev_end = -1
         for i, cue in enumerate(cues):
-            computed_sigs.append((cue.start_ms, cue.end_ms, cue.text, prev_scan))
-            prev_ends.append(prev_scan)
-            if force or i >= len(old_sigs) or old_sigs[i] != computed_sigs[-1]:
-                changed_indices.append(i)
-            if cue.end_ms - cue.start_ms > 0:
-                prev_scan = cue.end_ms
-        native_results: dict[int, tuple[SubtitleIssue, ...]] = {}
-        if changed_indices:
+            signature = (cue.start_ms, cue.end_ms, cue.text, prev_end)
+            signatures.append(signature)
+            if force or i >= old_count or old_sigs[i] != signature:
+                changed.append((i, prev_end))
+            if cue.end_ms > cue.start_ms:
+                prev_end = cue.end_ms
+
+        # 复用旧结果列表，只覆盖真正变化的行；未变化行仍共享原来的 issue 元组。
+        results = self._results[:n] + [()] * max(0, n - old_count)
+        error_counts = self._error_counts[:n] + [0] * max(0, n - old_count)
+        warning_counts = self._warning_counts[:n] + [0] * max(0, n - old_count)
+        # 行数未减少时沿用上次计数，再由变化行增量修正；截断（删除）时重新统计一次。
+        issue_total = self.issue_count if n >= old_count else sum(1 for group in results if group)
+
+        recomputed = 0
+        if changed:
+            native_results: dict[int, tuple[SubtitleIssue, ...]] = {}
             try:
                 from .media import _native as native_module
             except Exception:
                 native_module = None
             if native_module is not None and hasattr(native_module, "quality_metrics_batch"):
                 try:
-                    texts = [str(cues[i].text) for i in changed_indices]
-                    starts_buf = array("q", (int(cues[i].start_ms) for i in changed_indices)).tobytes()
-                    ends_buf = array("q", (int(cues[i].end_ms) for i in changed_indices)).tobytes()
-                    prev_buf = array("q", (int(prev_ends[i]) for i in changed_indices)).tobytes()
+                    texts = [str(cues[i].text) for i, _prev in changed]
+                    starts_buf = array("q", (int(cues[i].start_ms) for i, _prev in changed)).tobytes()
+                    ends_buf = array("q", (int(cues[i].end_ms) for i, _prev in changed)).tobytes()
+                    prev_buf = array("q", (int(prev) for _i, prev in changed)).tobytes()
                     metrics_list = native_module.quality_metrics_batch(
                         texts, starts_buf, ends_buf, prev_buf,
                         int(self.max_line_chars), int(self.max_lines),
                         int(self.min_duration_ms), int(self.max_duration_ms), float(self.max_reading_speed),
                     )
-                    for idx, metrics in zip(changed_indices, metrics_list):
+                    for (idx, _prev), metrics in zip(changed, metrics_list):
                         native_results[idx] = _issues_from_native_metrics(
                             metrics,
                             max_line_chars=self.max_line_chars,
@@ -606,45 +605,40 @@ class SubtitleQualityCache:
                         )
                 except Exception:
                     native_results = {}
-        for i, cue in enumerate(cues):
-            signature = (cue.start_ms, cue.end_ms, cue.text, prev_end)
-            if i not in changed_indices:
-                issues = old_results[i]
-                error_count = old_errors[i]
-                warning_count = old_warnings[i]
-            elif i in native_results:
-                issues = native_results[i]
+            for idx, prev_end_value in changed:
+                issues = native_results.get(idx)
+                if issues is None:
+                    issues = _evaluate_cue_quality(
+                        cues[idx], prev_end_value,
+                        max_line_chars=self.max_line_chars,
+                        max_lines=self.max_lines,
+                        min_duration_ms=self.min_duration_ms,
+                        max_duration_ms=self.max_duration_ms,
+                        max_reading_speed=self.max_reading_speed,
+                    )
                 recomputed += 1
-                error_count = sum(1 for issue in issues if issue.severity == "error")
-                warning_count = len(issues) - error_count
-            else:
-                issues = _evaluate_cue_quality(
-                    cue, prev_end,
-                    max_line_chars=self.max_line_chars,
-                    max_lines=self.max_lines,
-                    min_duration_ms=self.min_duration_ms,
-                    max_duration_ms=self.max_duration_ms,
-                    max_reading_speed=self.max_reading_speed,
-                )
-                recomputed += 1
-                error_count = sum(1 for issue in issues if issue.severity == "error")
-                warning_count = len(issues) - error_count
-            signatures.append(signature)
-            results.append(issues)
-            error_counts.append(error_count)
-            warning_counts.append(warning_count)
-            errors_total += error_count
-            warnings_total += warning_count
-            if cue.end_ms - cue.start_ms > 0:
-                prev_end = cue.end_ms
+                error_count = 0
+                for issue in issues:
+                    if issue.severity == "error":
+                        error_count += 1
+                had_issues = bool(results[idx])
+                has_issues = bool(issues)
+                if had_issues != has_issues:
+                    issue_total += 1 if has_issues else -1
+                results[idx] = issues
+                error_counts[idx] = error_count
+                warning_counts[idx] = len(issues) - error_count
+
         self._signatures = signatures
         self._results = results
         self._error_counts = error_counts
         self._warning_counts = warning_counts
         self.last_recomputed = recomputed
-        self.error_count = errors_total
-        self.warning_count = warnings_total
-        return list(results)
+        self.last_changed = tuple(idx for idx, _prev in changed)
+        self.error_count = sum(error_counts)
+        self.warning_count = sum(warning_counts)
+        self.issue_count = issue_total
+        return results
 
 
 def check_subtitle_quality(
@@ -799,7 +793,8 @@ def load_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike)
 def delete_editor_draft(draft_dir: str | os.PathLike, srt_path: str | os.PathLike) -> None:
     try:
         draft_file_path(draft_dir, srt_path).unlink(missing_ok=True)
-    except OSError:
+    except (OSError, SystemExit):
+        # 外部安全删除钩子限制时保留草稿文件，不让草稿清理异常中断主流程。
         pass
 
 
@@ -812,16 +807,7 @@ def search_cues(cues: list[Cue], query: str, *, case_sensitive: bool = False) ->
 
 
 def _reading_units(text: str) -> float:
-    cjk = 0
-    latin = 0
-    for ch in text:
-        if ch.isspace():
-            continue
-        if ch.isascii() and ch.isalnum():
-            latin += 1
-        elif ch.isalnum() and unicodedata.east_asian_width(ch) in ("W", "F"):
-            cjk += 1
-    return cjk + latin * 0.5
+    return reading_units(text)
 
 
 def auto_fix_subtitles(

@@ -22,3 +22,34 @@
 
 - 运行时主要依赖 PySide6；其余核心功能使用 Python 标准库与 FFmpeg 子进程。
 - 测试 / 打包开发依赖：pytest、Pillow、PyInstaller 等，仅用于开发与构建，不随用户运行包提供（PyInstaller 的引导程序按其许可证随打包产物附带）。
+
+## Silero VAD（语音活动检测模型）
+
+- 来源：<https://github.com/snakers4/silero-vad>
+- 版权：`Copyright (c) 2020-present Silero Team`
+- 许可：**MIT License**
+- 使用方式：从官方 `silero_vad.onnx` 提取模型权重保存为 `framevoice/native/silero_vad.bin`，由帧语原生 C++ 扩展直接执行前向推理，不依赖 onnxruntime。权重与推理代码随应用一并分发，按 MIT License 保留以下声明与许可全文：
+
+```text
+MIT License
+
+Copyright (c) 2020-present Silero Team
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```

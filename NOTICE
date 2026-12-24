@@ -2,3 +2,9 @@ FrameVoice (帧语)
 Copyright 2026 PCF0210
 
 This product includes software developed by PCF0210.
+
+Silero VAD (https://github.com/snakers4/silero-vad)
+Copyright (c) 2020-present Silero Team
+Licensed under the MIT License. FrameVoice includes model weights derived from
+silero_vad.onnx (framevoice/native/silero_vad.bin) and implements its inference
+natively in C++. See assets/licenses/THIRD_PARTY_NOTICES.md for the MIT text.

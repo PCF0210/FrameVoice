@@ -138,6 +138,28 @@ class SubtitleSearchIndex:
         ]
         self._rebuild_backend()
 
+    def update_row(self, index: int, text: str) -> bool:
+        """单行文本编辑的 O(1) 增量更新：不扫描整份字幕列表。"""
+        if not (0 <= index < len(self._raw_texts)):
+            return False
+        raw = str(text)
+        if self._raw_texts[index] == raw:
+            return False
+        normalised = normalise_search_text(raw, case_sensitive=self._case_sensitive)
+        if self._native is not None:
+            try:
+                self._native.update_text(index, normalised)
+            except Exception:
+                self._raw_texts[index] = raw
+                self._normalised_texts[index] = normalised
+                self._fall_back_to_python()
+                return True
+        else:
+            self._python.update_text(index, normalised)
+        self._raw_texts[index] = raw
+        self._normalised_texts[index] = normalised
+        return True
+
     def update(self, cues: Iterable[Cue]) -> int:
         """行数不变时只更新变化行；插入/删除导致行号变化时自动重建。"""
         raw = [str(cue.text) for cue in cues]

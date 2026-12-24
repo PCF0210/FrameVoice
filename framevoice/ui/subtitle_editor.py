@@ -10,7 +10,7 @@ import time
 from array import array
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QProcess, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import QEvent, QItemSelectionModel, QObject, QProcess, QRect, QRectF, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QBrush, QColor, QFont, QFontMetrics, QImage, QKeySequence, QPainter, QPen, QPixmap, QShortcut, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -243,6 +243,30 @@ def _short_text(text: str, limit: int = 60) -> str:
     return compact if len(compact) <= limit else compact[: limit - 1] + "…"
 
 
+def _set_widget_tone(widget: QLabel, tone: str) -> None:
+    """仅在 tone 真正变化时重新应用样式，避免每次按键都 unpolish/polish。"""
+    if widget.property("tone") == tone:
+        return
+    widget.setProperty("tone", tone)
+    style = widget.style()
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
+    widget.update()
+
+
+# 时间轴字幕层的固定配色与画笔：整层重绘时复用，避免逐条字幕创建 QColor / QPen。
+_TL_CUE_BRUSH = QBrush(QColor("#213B34"))
+_TL_CUE_PEN = QPen(QColor("#345A4D"), 1)
+_TL_CUE_SEL_BRUSH = QBrush(QColor("#2E6B58"))
+_TL_CUE_SEL_PEN = QPen(QColor("#8FF0CD"), 1.1)
+_TL_CUE_TEXT_PEN = QPen(QColor("#D4E8DE"))
+_TL_HANDLE_BRUSH = QBrush(QColor("#DFFFC1"))
+_TL_HANDLE_PEN = QPen(QColor("#DFFFC1"), 1.4)
+_TL_AXIS_TEXT_PEN = QPen(QColor("#81998E"))
+_TL_ALIGN_LEFT_VCENTER = Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft
+
+
 class SubtitlePreviewOverlay(QWidget):
     """叠在视频预览画面上的实时字幕层，按 ASS 模板绘制描边、阴影与安全区。"""
 
@@ -285,6 +309,16 @@ class SubtitlePreviewOverlay(QWidget):
         old = self._active_index
         self._active_index = self._cue_at(self._position_ms)
         if old != self._active_index or self.isVisible():
+            self.update()
+
+    def update_cue(self, index: int, cue: Cue) -> None:
+        """单条文本编辑时只替换对应字幕，不复制整份列表。"""
+        if not (0 <= index < len(self._cues)):
+            self.set_cues(list(self._cues))
+            return
+        self._cues[index] = cue
+        self._starts[index] = cue.start_ms
+        if index == self._active_index or self.isVisible():
             self.update()
 
     def set_position(self, position_ms: int) -> None:
@@ -523,6 +557,33 @@ class SubtitleTimelineWidget(QWidget):
             self._view_start_ms = max(0, min(self._view_start_ms, self._duration_ms - span))
             self._view_end_ms = min(self._duration_ms, self._view_start_ms + span)
         self.viewChanged.emit(self._view_start_ms, self._view_end_ms, self._zoom)
+        self.update()
+
+    def update_cue(self, index: int, cue: Cue) -> None:
+        """单条字幕变化的轻量更新：不复制整份列表、不重算时长与视窗。"""
+        if not (0 <= index < len(self._cues)):
+            self.set_cues(list(self._cues), self._duration_ms)
+            return
+        old = self._cues[index]
+        self._cues[index] = cue
+        self._starts[index] = cue.start_ms
+        self._ends[index] = cue.end_ms
+        if old.start_ms != cue.start_ms or old.end_ms != cue.end_ms:
+            self._cues_revision += 1
+            self.update()
+            return
+        # 仅文本变化：若该块在当前缩放下窄于文字绘制阈值（或不在视窗内），
+        # 静态像素层完全不变，无需让整层缓存失效重绘。
+        if self._duration_ms <= 0:
+            return
+        view_start, view_end = self._view_start_ms, self._view_end_ms
+        if cue.end_ms <= view_start or cue.start_ms >= view_end:
+            return
+        span_ms = min(cue.end_ms, view_end) - max(cue.start_ms, view_start)
+        span_px = span_ms * (max(11.0, float(self.width()) - 10.0) - 10.0) / float(max(1, view_end - view_start))
+        if span_px < 26.0:
+            return
+        self._cues_revision += 1
         self.update()
 
     def set_waveform_loading(self, loading: bool) -> None:
@@ -820,39 +881,85 @@ class SubtitleTimelineWidget(QWidget):
         p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         left, right = 10.0, max(11.0, float(width) - 10.0)
         view_start = self._view_start_ms
-        visible_indices = self._visible_indices(view_start, self._view_end_ms)
+        view_end = self._view_end_ms
+        visible_indices = self._visible_indices(view_start, view_end)
         self._painted_cues = len(visible_indices)
+        cues = self._cues
+        selected = self._selected_set
+        drag_index = self._drag_index
+        drag_edge = self._drag_edge
+        drag_time = self._drag_time
+        scale = (right - left) / float(max(1, view_end - view_start))
+        normal_brush = _TL_CUE_BRUSH
+        # 先连续绘制普通块（不逐条切换画刷/画笔），选中块与文字最后统一叠加。
+        p.setBrush(normal_brush)
+        p.setPen(_TL_CUE_PEN)
+        wide_blocks: list[tuple[QRectF, int]] = []
+        selected_blocks: list[tuple[QRectF, int]] = []
+        narrow_rects: list[QRect] = []
         for idx in visible_indices:
-            start, end = self._display_range(idx)
-            x1 = self._x_for_ms(max(start, view_start))
-            x2 = self._x_for_ms(min(end, self._view_end_ms))
-            rect = QRectF(x1, 76, max(3.0, x2 - x1), 18)
-            selected = idx in self._selected_set
-            # 活动高亮随播放位置变化，作为动态前景叠加；缓存层只保存静态样式。
-            if selected:
-                p.setBrush(QColor("#2E6B58"))
-                p.setPen(QPen(QColor("#8FF0CD"), 1.1))
+            cue = cues[idx]
+            start = cue.start_ms
+            end = cue.end_ms
+            if idx == drag_index:
+                if drag_edge == "start":
+                    start = drag_time
+                elif drag_edge == "end":
+                    end = drag_time
+            if start < view_start:
+                start = view_start
+            if end > view_end:
+                end = view_end
+            x1 = left + (start - view_start) * scale
+            x2 = left + (end - view_start) * scale
+            span_px = x2 - x1
+            if span_px < 3.0:
+                span_px = 3.0
+            rect = QRectF(x1, 76.0, span_px, 18.0)
+            if idx in selected:
+                selected_blocks.append((rect, idx))
+            elif x2 - x1 < 6.0:
+                # 远景缩放时每条只有 1-3 像素宽：收集成整数矩形一次性批量填充。
+                narrow_rects.append(QRect(int(x1), 76, max(3, int(x2 - x1)), 18))
             else:
-                p.setBrush(QColor("#213B34"))
-                p.setPen(QPen(QColor("#345A4D"), 1))
-            p.drawRoundedRect(rect, 4, 4)
-            if rect.width() >= 26:
-                p.setPen(QColor("#D4E8DE"))
+                p.drawRoundedRect(rect, 4, 4)
+                if span_px >= 26.0:
+                    wide_blocks.append((rect, idx))
+        if narrow_rects:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(normal_brush)
+            p.drawRects(narrow_rects)
+        if selected_blocks:
+            p.setBrush(_TL_CUE_SEL_BRUSH)
+            p.setPen(_TL_CUE_SEL_PEN)
+            for rect, idx in selected_blocks:
+                p.drawRoundedRect(rect, 4, 4)
+                if rect.width() >= 26.0:
+                    wide_blocks.append((rect, idx))
+        if wide_blocks:
+            p.setPen(_TL_CUE_TEXT_PEN)
+            align = _TL_ALIGN_LEFT_VCENTER
+            for rect, idx in wide_blocks:
                 p.drawText(
                     rect.adjusted(4, 0, -3, 0),
-                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
-                    _short_text(self._cues[idx].text, max(2, int(rect.width() // 9))),
+                    align,
+                    _short_text(cues[idx].text, max(2, int(rect.width() // 9))),
                 )
-            if selected:
-                p.setPen(QPen(QColor("#DFFFC1"), 1.4))
-                p.setBrush(QColor("#DFFFC1"))
+        if selected:
+            p.setPen(_TL_HANDLE_PEN)
+            p.setBrush(_TL_HANDLE_BRUSH)
+            cue_count = len(cues)
+            for idx in selected:
+                if not (0 <= idx < cue_count):
+                    continue
+                start, end = self._display_range(idx)
                 for edge_ms in (start, end):
-                    if view_start <= edge_ms <= self._view_end_ms:
-                        hx = self._x_for_ms(edge_ms)
+                    if view_start <= edge_ms <= view_end:
+                        hx = left + (edge_ms - view_start) * scale
                         p.drawRoundedRect(QRectF(hx - 2.5, 73, 5, 24), 2.5, 2.5)
-        p.setPen(QColor("#81998E"))
+        p.setPen(_TL_AXIS_TEXT_PEN)
         start_text = format_srt_time(view_start)[:11]
-        end_text = format_srt_time(self._view_end_ms)[:11]
+        end_text = format_srt_time(view_end)[:11]
         p.drawText(QRectF(left, height - 15, 90, 13), Qt.AlignmentFlag.AlignLeft, start_text)
         p.drawText(QRectF(right - 90, height - 15, 90, 13), Qt.AlignmentFlag.AlignRight, end_text)
         p.end()
@@ -1233,6 +1340,8 @@ class SubtitleEditorDialog(QDialog):
         self.txt_path = Path(txt_path) if txt_path else None
         self.max_line_chars = max(1, int(max_line_chars))
         self._quality_cache = SubtitleQualityCache(max_line_chars=self.max_line_chars)
+        self._quality_issues: list = []
+        self._issue_total = 0
         self._history = SubtitleHistory(max_entries=200)
         self._search_index = SubtitleSearchIndex()
         self._energy_envelope: EnergyEnvelope | None = None
@@ -2056,12 +2165,7 @@ class SubtitleEditorDialog(QDialog):
 
     def _set_status(self, message: str, *, tone: str = "muted") -> None:
         self.status_label.setText(message)
-        self.status_label.setProperty("tone", tone)
-        style = self.status_label.style()
-        if style is not None:
-            style.unpolish(self.status_label)
-            style.polish(self.status_label)
-        self.status_label.update()
+        _set_widget_tone(self.status_label, tone)
 
     def _sync_actions(self) -> None:
         rows = self._selected_rows()
@@ -2088,9 +2192,8 @@ class SubtitleEditorDialog(QDialog):
         self.btn_export.setEnabled(not busy)
         self.btn_open_project.setEnabled(not busy)
         self.btn_save_project.setEnabled(not busy)
-        issue_total = sum(1 for group in getattr(self, "_quality_issues", []) if group)
-        self.btn_prev_issue.setEnabled(issue_total > 0)
-        self.btn_next_issue.setEnabled(issue_total > 0)
+        self.btn_prev_issue.setEnabled(self._issue_total > 0)
+        self.btn_next_issue.setEnabled(self._issue_total > 0)
         if hasattr(self, "batch_bar"):
             self.batch_bar.setVisible(len(rows) > 1 and not busy)
             self.batch_count_label.setText(tr("已选 {count} 条", "{count} selected", count=len(rows)))
@@ -2146,16 +2249,20 @@ class SubtitleEditorDialog(QDialog):
         previous = self._selected_rows() if preserve_selection else []
         query = self.search_edit.text() if hasattr(self, "search_edit") else ""
         mode = str(self.filter_combo.currentData()) if hasattr(self, "filter_combo") else "all"
-        rows = self._search_index.search(query)
         issues = getattr(self, "_quality_issues", [])
-        if mode != "all":
+        if mode == "all":
+            # 无查询词时不生成整份下标列表，直接把 None 交给模型表示不过滤。
+            filtered = self._search_index.search(query) if query else None
+        else:
+            base = self._search_index.search(query) if query else range(len(self.cues))
             if mode == "issues":
-                rows = [r for r in rows if r < len(issues) and bool(issues[r])]
+                filtered = [r for r in base if r < len(issues) and bool(issues[r])]
             elif mode == "error":
-                rows = [r for r in rows if r < len(issues) and any(i.severity == "error" for i in issues[r])]
+                filtered = [r for r in base if r < len(issues) and any(i.severity == "error" for i in issues[r])]
             elif mode == "warning":
-                rows = [r for r in rows if r < len(issues) and any(i.severity == "warning" for i in issues[r])]
-        filtered = rows if query or mode != "all" else None
+                filtered = [r for r in base if r < len(issues) and any(i.severity == "warning" for i in issues[r])]
+            else:
+                filtered = list(base)
         self._table_model.set_filtered_rows(filtered)
         visible_count = self._table_model.rowCount()
         if hasattr(self, "filter_count_label"):
@@ -2185,7 +2292,8 @@ class SubtitleEditorDialog(QDialog):
 
     def _refresh_table(self, selected: int | list[int] | None = None) -> None:
         previous_rows = self._selected_rows()
-        self._search_index.rebuild(self.cues)
+        # 文本未变化（平移 / 调整时长等）时 update 只做一次线性比较，避免整份重建索引。
+        self._search_index.update(self.cues)
         self._updating_table = True
         self._table_model.refresh_all()
         self._updating_table = False
@@ -2216,7 +2324,8 @@ class SubtitleEditorDialog(QDialog):
         self._quality_issues = self._quality_cache.update(self.cues)
         errors = self._quality_cache.error_count
         warnings = self._quality_cache.warning_count
-        self._table_model.refresh_quality()
+        self._issue_total = self._quality_cache.issue_count
+        self._table_model.refresh_quality(self._quality_cache.last_changed)
         if errors:
             self.quality_label.setText(
                 tr("质量检查：{errors} 个错误 · {warnings} 个警告", "Quality check: {errors} errors · {warnings} warnings", errors=errors, warnings=warnings)
@@ -2233,12 +2342,7 @@ class SubtitleEditorDialog(QDialog):
         else:
             self.quality_label.setText(tr("质量检查：全部通过 ✓"))
             tone = "success"
-        self.quality_label.setProperty("tone", tone)
-        style = self.quality_label.style()
-        if style is not None:
-            style.unpolish(self.quality_label)
-            style.polish(self.quality_label)
-        self.quality_label.update()
+        _set_widget_tone(self.quality_label, tone)
         self._update_issue_label()
 
     def _update_issue_label(self) -> None:
@@ -2246,26 +2350,22 @@ class SubtitleEditorDialog(QDialog):
         issues = self._quality_issues[row] if 0 <= row < len(getattr(self, "_quality_issues", [])) else ()
         if not issues:
             self.issue_label.setText(tr("当前条：格式正常") if row >= 0 else "")
-            self.issue_label.setProperty("tone", "ok")
+            tone = "ok"
         else:
             lines = [
                 (tr("错误：") if i.severity == "error" else tr("建议：")) + localize_issue_message(i)
                 for i in issues
             ]
             self.issue_label.setText("\n".join(lines))
-            self.issue_label.setProperty("tone", "danger" if any(i.severity == "error" for i in issues) else "warn")
+            tone = "danger" if any(i.severity == "error" for i in issues) else "warn"
         self.issue_label.setVisible(bool(self.issue_label.text().strip()))
-        style = self.issue_label.style()
-        if style is not None:
-            style.unpolish(self.issue_label)
-            style.polish(self.issue_label)
-        self.issue_label.update()
+        _set_widget_tone(self.issue_label, tone)
 
     def _go_to_adjacent_issue(self, direction: int) -> bool:
         """F8 / Shift+F8：按源字幕顺序循环定位下一条或上一条质量问题。"""
         issues = getattr(self, "_quality_issues", [])
         n = len(self.cues)
-        bad_count = sum(1 for group in issues[:n] if group)
+        bad_count = self._issue_total
         if n <= 0 or bad_count <= 0:
             self._set_status(tr("质量检查没有发现需要定位的问题", "Quality check found no issues to navigate"), tone="muted")
             return False
@@ -2383,6 +2483,8 @@ class SubtitleEditorDialog(QDialog):
     def _update_active_index(self, *, scroll: bool) -> None:
         idx = self.timeline._cue_at(self._position_ms)
         old = self._active_index
+        if idx == old:
+            return
         self._active_index = idx
         self._table_model.refresh_background(old, idx)
         if scroll and idx >= 0:
@@ -2685,8 +2787,9 @@ class SubtitleEditorDialog(QDialog):
         self._commit_undo()
         self._update_dirty_state()
         self._table_model.refresh_row(row)
+        self.timeline.update_cue(row, new_cue)
         if self._preview_overlay is not None:
-            self._preview_overlay.set_cues(self.cues)
+            self._preview_overlay.update_cue(row, new_cue)
         self._refresh_quality()
         self._apply_table_filter(preserve_selection=True)
         self._seek_to(new_cue.start_ms)
@@ -2706,13 +2809,14 @@ class SubtitleEditorDialog(QDialog):
         if new_text == old.text:
             return
         self._record_undo(text_row=row)
-        self.cues[row] = Cue(old.start_ms, old.end_ms, new_text)
+        new_cue = Cue(old.start_ms, old.end_ms, new_text)
+        self.cues[row] = new_cue
         self._commit_undo()
-        self._search_index.update(self.cues)
+        self._search_index.update_row(row, new_text)
         self._table_model.refresh_row(row)
-        self.timeline.set_cues(self.cues, self._timeline_duration())
+        self.timeline.update_cue(row, new_cue)
         if self._preview_overlay is not None:
-            self._preview_overlay.set_cues(self.cues)
+            self._preview_overlay.update_cue(row, new_cue)
         self._refresh_quality()
         self._update_dirty_state()
 

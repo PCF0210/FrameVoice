@@ -41,7 +41,7 @@
 | **项目与恢复** | 单文件 SQLite `.fvproj` 保存字幕、样式、译文缓存、逐词对齐和关联路径；普通 SRT 模式另有草稿与本地翻译缓存。 |
 | **视频工具** | 后台片段剪辑、区间删除并拼接、精确重编码 / 快速流复制、字幕时间重映射；后台硬字幕烧录、实时进度与取消；逐词近似对齐 JSON。 |
 | **界面语言** | 简体中文 / English 即时切换，无需重启，保留当前队列和编辑状态。 |
-| **性能与隐私** | C++ 原生波形统计、能量停顿检测、时间轴对齐、逐词对齐、质量指标与搜索索引，多级回退；API Key 使用 Windows DPAPI 加密；日志脱敏；只上传必要音频或用户确认翻译的文字。 |
+| **性能与隐私** | C++ 原生波形统计、10 ms 声学特征与音节核检测、能量停顿检测、时间轴对齐、逐词对齐、质量指标与搜索索引，多级回退；API Key 使用 Windows DPAPI 加密；日志脱敏；只上传必要音频或用户确认翻译的文字。 |
 
 ## 界面预览
 
@@ -175,11 +175,13 @@ python -m framevoice
 
 DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的是**近似时间轴**：
 
-1. FFmpeg `silencedetect` 检测停顿，分片优先切在停顿位置。
-2. 文本按标点、显示宽度与最大行数排版。
-3. 对连续语音解码 8 kHz PCM，以 20 ms 帧计算 RMS、真实峰值和语音活动，并从能量包络补充 FFmpeg 漏检的短停顿、修剪头尾静音。
-4. 按句末 / 句中标点强度、停顿深度与时长，用动态规划全局匹配字幕边界与停顿；段内语速允许合理波动但保持整体一致，避免说话人忽快忽慢时时间轴整体漂移。
-5. 未被停顿吸附的边界在相邻锚点间按口播权重插值，再吸附到附近的能量低谷（换气或弱停顿）。
+1. 全片 8 kHz 单声道 PCM 只经 FFmpeg 解码一次：停顿检测、能量包络、声学特征与 Silero VAD 共用同一份 PCM；分片优先切在停顿位置（无原生扩展时回退 FFmpeg `silencedetect`）。声学特征按媒体路径 + 大小 + 修改时间缓存在系统临时目录（`.fvac`），重跑 / 断点恢复时不再全片解码，缓存上限自动清理。
+2. 文本按标点、显示宽度与最大行数排版；时长权重综合口播音节数（中文数字按“一百零五 / 十万 / 二零二四年”等读法展开、儿化合并、轻声 0.65 倍、英文弱读 0.7 倍、英文按音节、缩写逐字母）。
+3. 由 C++ 原生扩展计算 10 ms 帧长能量、log-mel 谱通量（起音 onset）、谱平坦度、300–3500 Hz 语音频带能量、语音活动掩码与**音节核（元音峰）**：能量门 + 谱平坦度（≤0.40）剔除宽带噪声，音节核做显著度 / 90 ms 间隔抑制；再从能量包络补充漏检的短停顿、修剪头尾静音。
+4. 神经语音活动检测（**Silero VAD**，原生 C++ 推理，权重随包附带约 2.1 MB，MIT 许可，不依赖 onnxruntime）：自带自校准门控 `silero_reliable()`——只有当模型对能量活动谐波帧的认同率 ≥40%（确认真人声而非纯乐音 / 提示音）时才启用；启用后剔除“能量有下凹但模型判定仍在说话”的假停顿，并把“内部不含音节核”的低概率区间补充为高抗噪停顿候选，噪声与背景音乐下仍能捕捉句间停顿。
+5. 按句末 / 句中标点强度、停顿深度与**期望停顿长度先验**（句号 380 ms / 逗号 180 ms / 省略 520 ms）用动态规划全局匹配边界与停顿；段内语速允许合理波动但保持整体一致。
+6. 未被停顿吸附的句内边界按音节数分位在音节核时间轴上定位（相邻两核中点），优先吸附到两核间语音频带能量最低点（回退 ±90 ms 能量低谷）；下一条字幕起点再吸附到起音 onset 陡升处，减少辅音字“字幕慢半拍”。为每条字幕给出 0–1 置信度（停顿 > 频带低谷 > 音节核 > 低谷 > 插值），可调用 `SilenceAwareAligner.align_with_confidence()` 获取。
+7. 成稿前对全片字幕做跨分片阅读节奏整形 `polish_cues`：保证跨分片接缝单调不重叠、尽量保留最小间隔、满足最短停留与 CPS 阅读速度上限并限制在片长范围内。缺少原生扩展或没有音节核时自动退回纯能量启发式。
 
 “逐词对齐”导出 `framevoice-word-alignment-v1` JSON，拉丁语言按词、中日韩文字按单字估算起止时间。它复用同一套能量低谷启发式，不等同于声学强制对齐模型；需要更高精度时应使用真实样本评测或外部强制对齐方案。
 
@@ -216,6 +218,8 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 | `native/quality_metrics.cpp` | 字幕质量指标批量计算与字符宽度表 |
 | `native/timeline_align.cpp` | 时间轴停顿候选构建、全局动态规划、边界插值与能量低谷吸附 |
 | `native/word_align.cpp` | 字幕逐词近似对齐批量计算 |
+| `native/acoustic.cpp` | FFT / 梅尔滤波、谱通量、谱平坦度、音节核检测与噪声门控 VAD |
+| `native/vad.cpp` | Silero VAD 原生神经网络推理（权重 `framevoice/native/silero_vad.bin`） |
 | `native/search.cpp` | 字幕倒排搜索索引、增量更新和候选行筛选 |
 | `native/module.cpp` | CPython 模块入口、版本与 ABI 导出 |
 
@@ -297,6 +301,8 @@ python -m pytest
 | `python tools/verify_native.py` | 校验产物版本、ABI、导出接口并生成 SHA-256 元数据 |
 | `python tools/build_exe.py` | 使用 PyInstaller 构建 Windows 单文件夹 EXE |
 | `python tools/evaluate_timeline.py` | 根据参考 JSON 评估字幕时间轴误差 |
+| `python tools/evaluate_tts_acoustic.py` | 真实 TTS 发音 + BGM/噪声/回声声学基准；`--external-dir` 评测外部人工标注目录 |
+| `python tools/export_silero_weights.py` | 从官方 `silero_vad.onnx` 重新导出 `silero_vad.bin` 权重（`tools/silero_reference.py` 为 numpy 参考校验） |
 | `python tools/render_previews.py` | 重新生成 `docs/` 界面预览 |
 | `python tools/make_icon.py` | 生成 `assets/app.png` 与 `assets/app.ico` 图标 |
 | `python tools/make_tts_sample.py` | 生成合成语音烟测素材 |

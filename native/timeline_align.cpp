@@ -92,26 +92,53 @@ double voiced_before(const std::vector<SpeechInterval>& speech, int t_ms) {
     return std::max(0.0, total);
 }
 
-std::pair<int, int> time_bounds_at_voiced_offset(const std::vector<SpeechInterval>& speech, double offset_ms) {
-    double total = 0.0;
-    for (const auto& span : speech) total += static_cast<double>(span.end_ms - span.start_ms);
+std::vector<double> build_speech_prefix(const std::vector<SpeechInterval>& speech) {
+    std::vector<double> prefix(speech.size() + 1, 0.0);
+    for (size_t i = 0; i < speech.size(); ++i) {
+        prefix[i + 1] = prefix[i] + static_cast<double>(speech[i].end_ms - speech[i].start_ms);
+    }
+    return prefix;
+}
+
+// 与 voiced_before 等价：先用二分找到第一个结束时间晚于 t 的语音段，前缀和直接给出此前全部时长。
+double voiced_before_fast(const std::vector<SpeechInterval>& speech, const std::vector<double>& prefix, int t_ms) {
+    size_t lo = 0;
+    size_t hi = speech.size();
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        if (speech[mid].end_ms <= t_ms) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    double total = prefix[lo];
+    if (lo < speech.size() && speech[lo].start_ms < t_ms) {
+        total += static_cast<double>(t_ms - speech[lo].start_ms);
+    }
+    return std::max(0.0, total);
+}
+
+// 与 time_bounds_at_voiced_offset 等价，用前缀和 + 二分代替每次线性扫描语音段。
+std::pair<int, int> time_bounds_fast(
+    const std::vector<SpeechInterval>& speech,
+    const std::vector<double>& prefix,
+    double offset_ms
+) {
+    const double total = prefix.back();
     if (offset_ms <= 1e-6) return {speech.front().start_ms, speech.front().start_ms};
     if (offset_ms >= total - 1e-6) return {speech.back().end_ms, speech.back().end_ms};
-    double cum = 0.0;
-    for (size_t i = 0; i < speech.size(); ++i) {
-        const auto& span = speech[i];
-        const double length = static_cast<double>(span.end_ms - span.start_ms);
-        if (offset_ms < cum + length - 1e-6) {
-            const int t = static_cast<int>(py_round_to_ll(span.start_ms + (offset_ms - cum)));
-            return {t, t};
-        }
-        if (std::fabs(offset_ms - (cum + length)) <= 1e-6) {
-            if (i + 1 < speech.size()) return {span.end_ms, speech[i + 1].start_ms};
-            return {span.end_ms, span.end_ms};
-        }
-        cum += length;
+    auto it = std::lower_bound(prefix.begin() + 1, prefix.end(), offset_ms - 1e-6);
+    size_t m = static_cast<size_t>(it - prefix.begin());
+    if (m < 1) m = 1;
+    if (m > speech.size()) m = speech.size();
+    const size_t i = m - 1;
+    if (std::fabs(offset_ms - prefix[m]) <= 1e-6) {
+        if (m < speech.size()) return {speech[i].end_ms, speech[m].start_ms};
+        return {speech[i].end_ms, speech[i].end_ms};
     }
-    return {speech.back().end_ms, speech.back().end_ms};
+    const int t = static_cast<int>(py_round_to_ll(speech[i].start_ms + (offset_ms - prefix[i])));
+    return {t, t};
 }
 
 PyObject* build_candidates(PyObject* /*self*/, PyObject* args) {
@@ -229,7 +256,8 @@ PyObject* build_candidates(PyObject* /*self*/, PyObject* args) {
             deduped.push_back(c);
         }
     }
-    for (auto& c : deduped) c.voiced_offset = voiced_before(speech, c.start_ms);
+    const std::vector<double> speech_prefix = build_speech_prefix(speech);
+    for (auto& c : deduped) c.voiced_offset = voiced_before_fast(speech, speech_prefix, c.start_ms);
 
     PyObject* result = PyList_New(static_cast<Py_ssize_t>(deduped.size()));
     if (!result) return nullptr;
@@ -249,12 +277,13 @@ PyObject* match_pauses(PyObject* /*self*/, PyObject* args) {
     PyObject* cum_obj = nullptr;
     PyObject* strengths_obj = nullptr;
     PyObject* candidates_obj = nullptr;
+    PyObject* priors_obj = Py_None;
     double rate = 0.0;
     double sigma = 0.0;
     double rate_cost_cap = 0.0;
     double min_block_ms = 0.0;
-    if (!PyArg_ParseTuple(args, "OOOdddd", &cum_obj, &strengths_obj, &candidates_obj,
-                          &rate, &sigma, &rate_cost_cap, &min_block_ms)) {
+    if (!PyArg_ParseTuple(args, "OOOdddd|O", &cum_obj, &strengths_obj, &candidates_obj,
+                          &rate, &sigma, &rate_cost_cap, &min_block_ms, &priors_obj)) {
         return nullptr;
     }
     if (!parse_sequence(cum_obj, "cum") || !parse_sequence(strengths_obj, "strengths") || !parse_sequence(candidates_obj, "candidates")) {
@@ -303,6 +332,22 @@ PyObject* match_pauses(PyObject* /*self*/, PyObject* args) {
     }
     Py_DECREF(cand_seq);
 
+    std::vector<double> priors(static_cast<size_t>(std::max(0, n - 1)), 0.0);
+    bool has_priors = false;
+    if (priors_obj != Py_None) {
+        PyObject* prior_seq = PySequence_Fast(priors_obj, "priors must be a sequence or None");
+        if (!prior_seq) return nullptr;
+        const Py_ssize_t plen = PySequence_Fast_GET_SIZE(prior_seq);
+        if (plen >= n - 1) {
+            has_priors = true;
+            for (int i = 0; i < n - 1; ++i) {
+                priors[static_cast<size_t>(i)] = PyFloat_AsDouble(PySequence_Fast_GET_ITEM(prior_seq, i));
+            }
+        }
+        Py_DECREF(prior_seq);
+        if (PyErr_Occurred()) return nullptr;
+    }
+
     const int m = static_cast<int>(candidates.size());
     auto no_match_result = [&]() -> PyObject* {
         PyObject* out = PyList_New(n + 1);
@@ -325,58 +370,107 @@ PyObject* match_pauses(PyObject* /*self*/, PyObject* args) {
     auto reward = [&](int k, const Candidate& c) -> double {
         const int s = strengths[static_cast<size_t>(k - 1)];
         const double duration_bonus = std::min(1.0, static_cast<double>(c.duration_ms) / 300.0);
-        if (s == 2) return 10.0 * c.quality + 1.2 * duration_bonus;
-        if (s == 1) return 4.2 * c.quality + 0.4 * duration_bonus;
-        return 0.9 * c.quality;
+        double base;
+        if (s == 2) base = 10.0 * c.quality + 1.2 * duration_bonus;
+        else if (s == 1) base = 4.2 * c.quality + 0.4 * duration_bonus;
+        else base = 0.9 * c.quality;
+        const double prior = has_priors ? priors[static_cast<size_t>(k - 1)] : 0.0;
+        if (prior > 0.0) {
+            const double scale = std::max(80.0, 0.45 * prior);
+            const double diff = (static_cast<double>(c.duration_ms) - prior) / scale;
+            const double d2 = diff * diff;
+            base -= 2.5 * d2 / (1.0 + d2);
+        }
+        return base;
     };
 
     const size_t total_states = static_cast<size_t>(n) * static_cast<size_t>(m);
     std::vector<double> dp(total_states, kInf);
     std::vector<int> prev_k(total_states, -1);
     std::vector<int> prev_j(total_states, -1);
-    auto state_index = [m](int k, int j) -> size_t {
-        return static_cast<size_t>(k) * static_cast<size_t>(m) + static_cast<size_t>(j);
-    };
+    const size_t stride = static_cast<size_t>(m);
+    const double cap = rate_cost_cap;
+
+    // 候选停顿的 voiced_offset 随时间单调递增，预计算残差 resid[k][j] = v_j - rate * cum[k]，
+    // 使内层转移的偏差只剩一次减法，并把 (k, k0) 相关的常数全部提到 j 循环外。
+    std::vector<double> voiced(stride);
+    for (int j = 0; j < m; ++j) voiced[static_cast<size_t>(j)] = candidates[static_cast<size_t>(j)].voiced_offset;
+    std::vector<double> resid(static_cast<size_t>(n + 1) * stride);
+    for (int k = 0; k <= n; ++k) {
+        const double base = rate * cum[static_cast<size_t>(k)];
+        double* row = &resid[static_cast<size_t>(k) * stride];
+        for (int j = 0; j < m; ++j) row[j] = voiced[static_cast<size_t>(j)] - base;
+    }
+    std::vector<double> reward_table(static_cast<size_t>(n) * stride, 0.0);
+    for (int k = 1; k < n; ++k) {
+        double* row = &reward_table[static_cast<size_t>(k) * stride];
+        for (int j = 0; j < m; ++j) row[j] = reward(k, candidates[static_cast<size_t>(j)]);
+    }
+    std::vector<double> pre(stride);
+    std::vector<int> bk_arr(stride);
+    std::vector<int> bj_arr(stride);
 
     for (int k = 1; k < n; ++k) {
         const double w_k = cum[static_cast<size_t>(k)];
+        const double* res_k = &resid[static_cast<size_t>(k) * stride];
+        const double k_min = static_cast<double>(k) * min_block_ms;
+        const double start_inv2s = 1.0 / (2.0 * sigma2_unit * std::max(0.5, w_k));
         for (int j = 0; j < m; ++j) {
-            const Candidate& c = candidates[static_cast<size_t>(j)];
-            const double v_j = c.voiced_offset;
-            double best = kInf;
-            int back_k = -1;
-            int back_j = -1;
-            const double r = reward(k, c);
-            if (v_j >= static_cast<double>(k) * min_block_ms) {
-                const double cost = segment_cost(v_j, w_k) - r;
-                if (cost < best) {
-                    best = cost;
-                    back_k = -2;
-                    back_j = -1;
-                }
+            if (voiced[static_cast<size_t>(j)] >= k_min) {
+                const double dev = res_k[j];
+                double seg = dev * dev * start_inv2s;
+                if (seg > cap) seg = cap;
+                pre[static_cast<size_t>(j)] = seg;
+                bk_arr[static_cast<size_t>(j)] = -2;
+            } else {
+                pre[static_cast<size_t>(j)] = kInf;
+                bk_arr[static_cast<size_t>(j)] = -1;
             }
-            for (int k0 = 1; k0 < k; ++k0) {
-                const double dw = w_k - cum[static_cast<size_t>(k0)];
-                if (dw <= 0) continue;
-                const double min_dv = static_cast<double>(k - k0) * min_block_ms;
-                for (int j0 = 0; j0 < j; ++j0) {
-                    const size_t idx0 = state_index(k0, j0);
-                    const double base = dp[idx0];
+            bj_arr[static_cast<size_t>(j)] = -1;
+        }
+        for (int k0 = 1; k0 < k; ++k0) {
+            const double dw = w_k - cum[static_cast<size_t>(k0)];
+            if (dw <= 0.0) continue;
+            const double inv2s = 1.0 / (2.0 * sigma2_unit * std::max(0.5, dw));
+            const double min_dv = static_cast<double>(k - k0) * min_block_ms;
+            const double* base_row = &dp[static_cast<size_t>(k0) * stride];
+            const double* res_k0 = &resid[static_cast<size_t>(k0) * stride];
+            int j0_max = -1;
+            for (int j = 0; j < m; ++j) {
+                const double vj = voiced[static_cast<size_t>(j)];
+                while (j0_max + 1 < j && vj - voiced[static_cast<size_t>(j0_max + 1)] >= min_dv) ++j0_max;
+                if (j0_max < 0) continue;
+                const double rk = res_k[j];
+                double best = pre[static_cast<size_t>(j)];
+                int best_k0 = bk_arr[static_cast<size_t>(j)];
+                int best_j0 = bj_arr[static_cast<size_t>(j)];
+                for (int j0 = 0; j0 <= j0_max; ++j0) {
+                    const double base = base_row[j0];
                     if (base == kInf) continue;
-                    const double dv = v_j - candidates[static_cast<size_t>(j0)].voiced_offset;
-                    if (dv < min_dv) continue;
-                    const double cost = base + segment_cost(dv, dw) - r;
+                    const double dev = rk - res_k0[j0];
+                    double seg = dev * dev * inv2s;
+                    if (seg > cap) seg = cap;
+                    const double cost = base + seg;
                     if (cost < best) {
                         best = cost;
-                        back_k = k0;
-                        back_j = j0;
+                        best_k0 = k0;
+                        best_j0 = j0;
                     }
                 }
+                pre[static_cast<size_t>(j)] = best;
+                bk_arr[static_cast<size_t>(j)] = best_k0;
+                bj_arr[static_cast<size_t>(j)] = best_j0;
             }
-            const size_t idx = state_index(k, j);
-            dp[idx] = best;
-            prev_k[idx] = back_k;
-            prev_j[idx] = back_j;
+        }
+        double* dp_row = &dp[static_cast<size_t>(k) * stride];
+        int* pk_row = &prev_k[static_cast<size_t>(k) * stride];
+        int* pj_row = &prev_j[static_cast<size_t>(k) * stride];
+        const double* rew_row = &reward_table[static_cast<size_t>(k) * stride];
+        for (int j = 0; j < m; ++j) {
+            const double value = pre[static_cast<size_t>(j)];
+            dp_row[j] = value == kInf ? kInf : value - rew_row[j];
+            pk_row[j] = bk_arr[static_cast<size_t>(j)];
+            pj_row[j] = bj_arr[static_cast<size_t>(j)];
         }
     }
 
@@ -388,17 +482,23 @@ PyObject* match_pauses(PyObject* /*self*/, PyObject* args) {
         best_k = -2;
         best_j = -1;
     }
+    const double total_res = total_voiced - rate * total_w;
     for (int k0 = 1; k0 < n; ++k0) {
         const double dw = total_w - cum[static_cast<size_t>(k0)];
-        if (dw <= 0) continue;
+        if (dw <= 0.0) continue;
+        const double inv2s = 1.0 / (2.0 * sigma2_unit * std::max(0.5, dw));
         const double min_dv = static_cast<double>(n - k0) * min_block_ms;
+        const double* base_row = &dp[static_cast<size_t>(k0) * stride];
+        const double* res_k0 = &resid[static_cast<size_t>(k0) * stride];
         for (int j0 = 0; j0 < m; ++j0) {
-            const size_t idx0 = state_index(k0, j0);
-            const double base = dp[idx0];
+            const double base = base_row[j0];
             if (base == kInf) continue;
-            const double dv = total_voiced - candidates[static_cast<size_t>(j0)].voiced_offset;
+            const double dv = total_voiced - voiced[static_cast<size_t>(j0)];
             if (dv < min_dv) continue;
-            const double cost = base + segment_cost(dv, dw);
+            const double dev = total_res - res_k0[j0];
+            double seg = dev * dev * inv2s;
+            if (seg > cap) seg = cap;
+            const double cost = base + seg;
             if (cost < best_total) {
                 best_total = cost;
                 best_k = k0;
@@ -413,7 +513,7 @@ PyObject* match_pauses(PyObject* /*self*/, PyObject* args) {
         int j = best_j;
         while (k > 0 && j >= 0 && k < n) {
             matches[static_cast<size_t>(k)] = j;
-            const size_t idx = state_index(k, j);
+            const size_t idx = static_cast<size_t>(k) * stride + static_cast<size_t>(j);
             const int pk = prev_k[idx];
             const int pj = prev_j[idx];
             if (pk <= 0) break;
@@ -541,6 +641,14 @@ PyObject* reconstruct_boundaries(PyObject* /*self*/, PyObject* args) {
 
     std::vector<double> cum(static_cast<size_t>(n + 1), 0.0);
     for (int i = 0; i < n; ++i) cum[static_cast<size_t>(i + 1)] = cum[static_cast<size_t>(i)] + weights[static_cast<size_t>(i)];
+    const std::vector<double> speech_prefix = build_speech_prefix(speech);
+    bool valleys_sorted = true;
+    for (size_t vi = 1; vi < valley_times.size(); ++vi) {
+        if (valley_times[vi] < valley_times[vi - 1]) {
+            valleys_sorted = false;
+            break;
+        }
+    }
 
     std::vector<int> pos_end(static_cast<size_t>(n + 1), -1);
     std::vector<int> pos_start(static_cast<size_t>(n + 1), -1);
@@ -582,7 +690,7 @@ PyObject* reconstruct_boundaries(PyObject* /*self*/, PyObject* args) {
             const double fraction = (cum[static_cast<size_t>(k)] - w0) / (w1 - w0);
             double v = v0 + (v1 - v0) * fraction;
             v = std::min(total_voiced, std::max(0.0, v));
-            auto bounds = time_bounds_at_voiced_offset(speech, v);
+            auto bounds = time_bounds_fast(speech, speech_prefix, v);
             int end_t = bounds.first;
             int start_t = bounds.second;
             if (!valley_times.empty() && end_t == start_t) {
@@ -595,9 +703,15 @@ PyObject* reconstruct_boundaries(PyObject* /*self*/, PyObject* args) {
                 const int high = std::min(next_limit, end_t + static_cast<int>(tolerance)) - 20;
                 int best_idx = -1;
                 double best_dist = tolerance + 1e-6;
-                for (size_t vi = 0; vi < valley_times.size(); ++vi) {
-                    if (used[vi]) continue;
+                size_t vi_begin = 0;
+                if (valleys_sorted) {
+                    // 谷值时间有序：只扫描 (low, high) 窗口内的谷值
+                    vi_begin = static_cast<size_t>(std::upper_bound(valley_times.begin(), valley_times.end(), low) - valley_times.begin());
+                }
+                for (size_t vi = vi_begin; vi < valley_times.size(); ++vi) {
                     const int t = valley_times[vi];
+                    if (valleys_sorted && t >= high) break;
+                    if (used[vi]) continue;
                     if (t <= low || t >= high) continue;
                     const double dist = std::fabs(static_cast<double>(t - end_t));
                     if (dist < best_dist) {

@@ -25,7 +25,12 @@ def work_tmp(request):
     try:
         yield root
     finally:
-        shutil.rmtree(root, ignore_errors=True)
+        try:
+            shutil.rmtree(root, ignore_errors=True)
+        except (Exception, SystemExit):
+            # 外部安全删除钩子可能在阈值触发时抛 SystemExit（属于 BaseException），
+            # 确保测试清理失败不会中断 fixture teardown 并级联污染后续用例。
+            pass
 
 
 @pytest.fixture

@@ -30,6 +30,17 @@ def qapp():
     yield app
 
 
+def _pump_events(ms: int) -> None:
+    """处理 Qt 事件并用释放 GIL 的 time.sleep 等待，避免 QTest.qWait 在 QThread 高负载下饥饿阻塞。"""
+    deadline = time.monotonic() + max(0, ms) / 1000.0
+    while True:
+        QApplication.processEvents()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(0.01, remaining))
+
+
 def make_window(work_tmp, *, configure_key: bool = True) -> tuple[MainWindow, SettingsStore, CheckpointRepository]:
     store = SettingsStore(work_tmp / "data" / "settings.json")
     if configure_key:
@@ -43,14 +54,14 @@ def make_window(work_tmp, *, configure_key: bool = True) -> tuple[MainWindow, Se
     repo.ensure_schema()
     window = MainWindow(store=store, repository=repo, work_root=work_tmp / "work")
     window.show()
-    QTest.qWait(30)
+    _pump_events(30)
     return window, store, repo
 
 
 def wait_until(app, predicate, timeout=120.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        QTest.qWait(40)
+        _pump_events(25)
         if predicate():
             return True
     return False
@@ -117,7 +128,7 @@ def test_ui_basic_add_run_success_and_state(work_tmp, asr_server, qapp, monkeypa
     finally:
         window.close()
         window.deleteLater()
-        QTest.qWait(50)
+        _pump_events(50)
 
 
 def test_ui_restores_unfinished_job_and_shows_resume_state(work_tmp, qapp, monkeypatch):
@@ -147,7 +158,7 @@ def test_ui_restores_unfinished_job_and_shows_resume_state(work_tmp, qapp, monke
         repo.set_job_state(job_id, "paused", pause_reason="user_cancelled")
         window2 = MainWindow(store=store, repository=repo, work_root=work_tmp / "work")
         window2.show()
-        QTest.qWait(30)
+        _pump_events(30)
         try:
             t2 = window2.tasks[0]
             assert t2.state == "paused"
@@ -155,11 +166,11 @@ def test_ui_restores_unfinished_job_and_shows_resume_state(work_tmp, qapp, monke
             assert "已完成 1/" in window2.cards[t2.task_id].status_label.text()
             assert window2.start_button.text() == "继续识别"
         finally:
-            window2.close(); window2.deleteLater(); QTest.qWait(30)
+            window2.close(); window2.deleteLater(); _pump_events(30)
     finally:
         window.close()
         window.deleteLater()
-        QTest.qWait(50)
+        _pump_events(50)
 
 
 def test_ui_missing_key_opens_settings_instead_of_sending(work_tmp, qapp, monkeypatch):
@@ -174,7 +185,7 @@ def test_ui_missing_key_opens_settings_instead_of_sending(work_tmp, qapp, monkey
         assert window._processing is False
         assert window.tasks[0].state == "waiting"
     finally:
-        window.close(); window.deleteLater(); QTest.qWait(30)
+        window.close(); window.deleteLater(); _pump_events(30)
 
 
 def test_ui_confirm_uncertain_requires_explicit_user_confirmation(work_tmp, qapp, monkeypatch):
@@ -192,7 +203,7 @@ def test_ui_confirm_uncertain_requires_explicit_user_confirmation(work_tmp, qapp
     repo.mark_chunk_uncertain(job_id, c.idx, aid, http_status=504, error_kind="server_uncertain", error_message="fake")
     window = MainWindow(store=store, repository=repo, work_root=work_tmp / "work")
     window.show()
-    QTest.qWait(30)
+    _pump_events(30)
     try:
         task = window.tasks[0]
         assert task.state == "needs_confirmation" and task.uncertain_count == 1
@@ -209,7 +220,7 @@ def test_ui_confirm_uncertain_requires_explicit_user_confirmation(work_tmp, qapp
         assert task.state == "needs_confirmation"
         assert not window._processing
     finally:
-        window.close(); window.deleteLater(); QTest.qWait(30)
+        window.close(); window.deleteLater(); _pump_events(30)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows window-class icons only")
@@ -219,7 +230,7 @@ def test_windows_window_icons_use_the_app_icon(qapp):
     widget = QWidget()
     widget.resize(200, 100)
     widget.show()
-    QTest.qWait(30)
+    _pump_events(30)
     try:
         user32 = ctypes.windll.user32
         user32.GetClassLongPtrW.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -233,7 +244,7 @@ def test_windows_window_icons_use_the_app_icon(qapp):
     finally:
         widget.close()
         widget.deleteLater()
-        QTest.qWait(30)
+        _pump_events(30)
 
 
 def test_ui_edit_subtitle_action_opens_editor_and_updates_count(work_tmp, qapp, monkeypatch):
@@ -284,7 +295,7 @@ def test_ui_edit_subtitle_action_opens_editor_and_updates_count(work_tmp, qapp, 
     finally:
         window.close()
         window.deleteLater()
-        QTest.qWait(30)
+        _pump_events(30)
 
 
 def test_ui_manual_subtitle_entry_needs_no_api_key(work_tmp, qapp, monkeypatch):
@@ -346,4 +357,4 @@ def test_ui_manual_subtitle_entry_needs_no_api_key(work_tmp, qapp, monkeypatch):
     finally:
         window.close()
         window.deleteLater()
-        QTest.qWait(30)
+        _pump_events(30)

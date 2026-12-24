@@ -70,6 +70,16 @@ EXPORT_FORMATS: tuple[tuple[str, str, str], ...] = (
 
 IMPORT_SUFFIXES: tuple[str, ...] = (".srt", ".vtt", ".ass", ".ssa", ".lrc", ".json")
 
+_VTT_TAG_RE = re.compile(r"<[^>]*>")
+_WEB_TIMESTAMP_RE = re.compile(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$")
+_ASS_TIMESTAMP_RE = re.compile(r"^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$")
+_ASS_ESCAPE_RE = re.compile(r"\\(.)|(?<!\\)\{[^}]*\}", re.DOTALL)
+_ASS_ESCAPE_MAP = {"N": "\n", "n": "\n", "h": " "}
+_LRC_OFFSET_RE = re.compile(r"\[offset\s*:\s*([+-]?\d+)\]", re.IGNORECASE)
+_LRC_TAG_RE = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+_LRC_INLINE_TAG_RE = re.compile(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>")
+_NON_DIGIT_RE = re.compile(r"\D")
+
 
 def _color_to_ass(hex_color: str) -> str:
     value = str(hex_color).strip().lstrip("#")
@@ -221,13 +231,14 @@ def build_json(cues: list[Cue], *, title: str = "", style_id: str = "") -> str:
 
 
 def _clock_parts_to_ms(hours: int, minutes: int, seconds: int, fraction: str) -> int:
-    digits = re.sub(r"\D", "", fraction or "")[:3].ljust(3, "0")
+    digits = _NON_DIGIT_RE.sub("", fraction or "")[:3].ljust(3, "0")
     return ((int(hours) * 60 + int(minutes)) * 60 + int(seconds)) * 1000 + int(digits or 0)
 
 
 def _parse_web_timestamp(raw: str) -> int:
-    token = raw.strip().split()[0] if raw.strip() else ""
-    match = re.match(r"^(?:(\d+):)?(\d{1,2}):(\d{2})(?:[.,](\d{1,3}))?$", token)
+    stripped = raw.strip()
+    token = stripped.split()[0] if stripped else ""
+    match = _WEB_TIMESTAMP_RE.match(token)
     if not match:
         raise SubtitleEditError(f"无效的时间码：{raw.strip()[:60]}")
     hours = int(match.group(1) or 0)
@@ -262,7 +273,10 @@ def parse_vtt(text: str) -> list[Cue]:
         body_lines = lines[timing_idx + 1 :]
         cleaned: list[str] = []
         for line in body_lines:
-            plain = html.unescape(re.sub(r"<[^>]*>", "", line)).strip()
+            plain = _VTT_TAG_RE.sub("", line)
+            if "&" in plain:
+                plain = html.unescape(plain)
+            plain = plain.strip()
             if plain:
                 cleaned.append(plain)
         body = "\n".join(cleaned)
@@ -273,7 +287,7 @@ def parse_vtt(text: str) -> list[Cue]:
 
 
 def _parse_ass_timestamp(raw: str) -> int:
-    match = re.match(r"^(\d+):(\d{1,2}):(\d{1,2})[.:](\d{1,3})$", raw.strip())
+    match = _ASS_TIMESTAMP_RE.match(raw.strip())
     if not match:
         raise SubtitleEditError(f"无效的 ASS/SSA 时间码：{raw.strip()[:60]}")
     fraction = match.group(4)
@@ -285,27 +299,17 @@ def _parse_ass_timestamp(raw: str) -> int:
     return _clock_parts_to_ms(int(match.group(1)), int(match.group(2)), int(match.group(3)), fraction)
 
 
+def _unescape_ass_repl(match: re.Match) -> str:
+    ch = match.group(1)
+    if ch is None:
+        return ""
+    return _ASS_ESCAPE_MAP.get(ch, ch)
+
+
 def _unescape_ass_text(raw: str) -> str:
-    raw = re.sub(r"(?<!\\)\{[^}]*\}", "", raw)
-    out: list[str] = []
-    i = 0
-    while i < len(raw):
-        ch = raw[i]
-        if ch == "\\" and i + 1 < len(raw):
-            nxt = raw[i + 1]
-            if nxt in {"N", "n"}:
-                out.append("\n")
-            elif nxt == "h":
-                out.append(" ")
-            elif nxt in {"\\", "{", "}"}:
-                out.append(nxt)
-            else:
-                out.append(nxt)
-            i += 2
-        else:
-            out.append(ch)
-            i += 1
-    return "".join(out).strip("\n")
+    if "\\" not in raw and "{" not in raw:
+        return raw.strip("\n")
+    return _ASS_ESCAPE_RE.sub(_unescape_ass_repl, raw).strip("\n")
 
 
 def parse_ass(text: str, *, legacy: bool = False) -> list[Cue]:
@@ -348,10 +352,10 @@ def parse_lrc(text: str) -> list[Cue]:
     """解析 LRC 时间标签；重复时间行合并为双语/多行字幕，结束时间取下一条开始。"""
     normalized = str(text).lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     offset_ms = 0
-    offset_match = re.search(r"\[offset\s*:\s*([+-]?\d+)\]", normalized, re.IGNORECASE)
+    offset_match = _LRC_OFFSET_RE.search(normalized)
     if offset_match:
         offset_ms = int(offset_match.group(1))
-    tag_re = re.compile(r"\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]")
+    tag_re = _LRC_TAG_RE
     collected: dict[int, list[str]] = {}
     for raw_line in normalized.split("\n"):
         line = raw_line.strip()
@@ -361,7 +365,7 @@ def parse_lrc(text: str) -> list[Cue]:
         if not matches or matches[0].start() != 0:
             continue
         text_part = tag_re.sub("", line)
-        text_part = re.sub(r"<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>", "", text_part).strip()
+        text_part = _LRC_INLINE_TAG_RE.sub("", text_part).strip()
         if not text_part:
             continue
         for match in matches:

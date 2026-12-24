@@ -24,6 +24,13 @@ from typing import Callable
 
 from ..common import constants
 from ..common.security import redact_text
+from .acoustic import (
+    acoustic_cache_file,
+    acoustic_features_from_pcm,
+    analyze_acoustic_features,
+    load_acoustic_cache,
+    save_acoustic_cache,
+)
 from .asr import ASRFailure, request_asr
 from .checkpoints import (
     ArtifactRow,
@@ -38,15 +45,17 @@ from .media import (
     MediaError,
     MediaTools,
     analyze_energy_envelope,
+    decode_pcm,
     detect_silences,
     extract_chunk_wav,
     pauses_for_chunk,
     plan_chunks,
     probe_media,
     resolve_tools,
+    silences_from_energy,
 )
 from .subtitles import Cue, build_plain_text, build_srt
-from .timeline import TimelineError, get_aligner
+from .timeline import TimelineError, get_aligner, polish_cues
 
 PLAN_VERSION = "media-plan-v1"
 DEFAULT_ALIGNER = "silence_aware"
@@ -158,7 +167,7 @@ def _atomic_write(path: Path, payload: bytes) -> None:
     finally:
         try:
             tmp.unlink(missing_ok=True)
-        except OSError:
+        except (Exception, SystemExit):
             pass
 
 
@@ -203,7 +212,8 @@ def cleanup_orphan_workdirs(work_base: str | os.PathLike | None = None) -> int:
             shutil.rmtree(child)
             if not child.exists():
                 cleaned += 1
-        except OSError:
+        except (OSError, SystemExit):
+            # 外部安全删除钩子（如系统回收站限制）可能抛 SystemExit，孤儿目录留待下次清理。
             continue
     return cleaned
 
@@ -229,6 +239,43 @@ class TranscriptionPipeline:
         self.retry_max_delay = max(0.0, float(retry_max_delay))
         self.retry_jitter = bool(retry_jitter)
         self._sleep_fn = sleep_fn
+        # 声学特征 / PCM 会话内缓存：prepare_job 与 _finalize 共享一次全片解码结果。
+        self._session_acoustic: dict[tuple[str, int, int], object] = {}
+
+    def _ac_cache_dir(self) -> Path:
+        # 放在系统临时缓存目录而不是任务 work 目录：既保证 work 在结束后清空、不留下孤儿文件，
+        # 又能跨进程 / 跨任务恢复共享声学特征缓存。
+        return Path(tempfile.gettempdir()) / "framevoice_acoustic_cache"
+
+    def _ac_cache_path(self, source: Path, size: int, mtime_ns: int) -> Path:
+        return acoustic_cache_file(
+            self._ac_cache_dir(), source, size=size, mtime_ns=mtime_ns, sample_rate=8000
+        )
+
+    def _get_or_build_acoustic(
+        self, source: Path, size: int, mtime_ns: int, duration_ms: int, cancel: threading.Event
+    ):
+        """优先内存缓存 → 磁盘 .fvac 缓存 → 一次 FFmpeg 解码并写回缓存。"""
+        key = (str(source), int(size), int(mtime_ns))
+        if key in self._session_acoustic:
+            return self._session_acoustic[key]
+        cache_path = self._ac_cache_path(source, size, mtime_ns)
+        cached = load_acoustic_cache(cache_path)
+        if cached is not None:
+            self._session_acoustic[key] = cached
+            return cached
+        pcm = decode_pcm(
+            source, self.tools, sample_rate=8000,
+            timeout=max(120.0, float(duration_ms) / 1000.0 * 2.0), cancel_event=cancel,
+        )
+        feats = acoustic_features_from_pcm(pcm, sample_rate=8000)
+        if feats is not None:
+            self._session_acoustic[key] = feats
+            try:
+                save_acoustic_cache(cache_path, feats)
+            except (Exception, SystemExit):
+                pass
+        return feats
 
     @staticmethod
     def _emit(callback: EventCallback, event: PipelineEvent) -> None:
@@ -266,16 +313,34 @@ class TranscriptionPipeline:
         if cancel.is_set():
             raise PipelineCancelled("已取消")
         self._emit(on_event, PipelineEvent("analyzing", "正在寻找停顿，智能分片…", progress=0.05))
-        try:
-            pauses = detect_silences(
-                source, info.duration_ms, self.tools,
-                noise_db=float(request.noise_db), min_silence_s=float(request.min_silence_s),
-                cancel_event=cancel,
-            )
-        except MediaCancelled as exc:
-            raise PipelineCancelled("已取消") from exc
-        except MediaError as exc:
-            raise PipelineError(str(exc)) from exc
+        pauses = None
+        if aligner.name == "silence_aware":
+            try:
+                src_stat = source.stat()
+                feats = self._get_or_build_acoustic(
+                    source, src_stat.st_size, src_stat.st_mtime_ns, info.duration_ms, cancel
+                )
+                if feats is not None:
+                    energy = feats.energy_envelope()
+                    pauses = silences_from_energy(
+                        energy, info.duration_ms,
+                        noise_db=float(request.noise_db), min_silence_s=float(request.min_silence_s),
+                    )
+            except MediaCancelled as exc:
+                raise PipelineCancelled("已取消") from exc
+            except Exception:
+                pauses = None
+        if pauses is None:
+            try:
+                pauses = detect_silences(
+                    source, info.duration_ms, self.tools,
+                    noise_db=float(request.noise_db), min_silence_s=float(request.min_silence_s),
+                    cancel_event=cancel,
+                )
+            except MediaCancelled as exc:
+                raise PipelineCancelled("已取消") from exc
+            except MediaError as exc:
+                raise PipelineError(str(exc)) from exc
         if cancel.is_set():
             raise PipelineCancelled("已取消")
         self._emit(on_event, PipelineEvent("analyzing", "正在规划识别片段…", progress=0.09))
@@ -481,7 +546,11 @@ class TranscriptionPipeline:
                             if fut.cancel():
                                 running.pop(fut)
         finally:
-            shutil.rmtree(workdir, ignore_errors=True)
+            try:
+                shutil.rmtree(workdir, ignore_errors=True)
+            except (Exception, SystemExit):
+                # 临时目录清理绝不能反过来杀死已完成的识别任务；残留目录由下次启动清理。
+                pass
 
         chunks = self.repo.load_chunks(job_id)
         counts = {s: sum(1 for c in chunks if c.status == s) for s in ("pending", "in_flight", "done", "uncertain")}
@@ -558,7 +627,8 @@ class TranscriptionPipeline:
         finally:
             try:
                 wav_path.unlink(missing_ok=True)
-            except OSError:
+            except (Exception, SystemExit):
+                # 临时音频清理失败不影响后续 ASR 请求（残留由 workdir 清理或下次启动处理）。
                 pass
         if cancel_event.is_set():
             raise _ChunkCancelled()
@@ -706,17 +776,41 @@ class TranscriptionPipeline:
         try:
             aligner = get_aligner(job.aligner_name)
             energy = None
+            acoustic = None
             if job.aligner_name == "silence_aware":
+                # 优先复用 prepare_job 阶段已解码的特征或磁盘缓存，避免再次全片 FFmpeg 解码。
                 try:
-                    energy = analyze_energy_envelope(
-                        job.source_path,
-                        self.tools,
-                        timeout=max(120.0, job.audio_duration_ms / 1000.0 * 2.0),
-                        cancel_event=cancel,
+                    feats = self._get_or_build_acoustic(
+                        Path(job.source_path), int(job.source_size), int(job.source_mtime_ns),
+                        int(job.audio_duration_ms), cancel,
                     )
                 except Exception:
-                    # 轻量增强失败时退回原有停顿 + 权重对齐，不影响成稿。
-                    energy = None
+                    feats = None
+                if feats is None:
+                    try:
+                        acoustic = analyze_acoustic_features(
+                            job.source_path,
+                            self.tools,
+                            timeout=max(120.0, job.audio_duration_ms / 1000.0 * 2.0),
+                            cancel_event=cancel,
+                        )
+                    except Exception:
+                        acoustic = None
+                else:
+                    acoustic = feats
+                if acoustic is not None:
+                    energy = acoustic.energy_envelope()
+                else:
+                    try:
+                        energy = analyze_energy_envelope(
+                            job.source_path,
+                            self.tools,
+                            timeout=max(120.0, job.audio_duration_ms / 1000.0 * 2.0),
+                            cancel_event=cancel,
+                        )
+                    except Exception:
+                        # 轻量增强失败时退回原有停顿 + 权重对齐，不影响成稿。
+                        energy = None
             cues: list[Cue] = []
             for c in chunks:
                 if c.status != "done":
@@ -728,8 +822,13 @@ class TranscriptionPipeline:
                 cues.extend(aligner.align(
                     text, chunk_start_ms=c.start_ms, chunk_end_ms=end_ms,
                     pauses=c.pauses, max_line_chars=int(config.get("max_line_chars", 16)),
-                    energy=energy,
+                    energy=energy, acoustic=acoustic,
                 ))
+            # 跨分片全局阅读节奏整形：消除分片接缝处贴死 / 重叠，控制最小停留与阅读速度。
+            cues = polish_cues(
+                cues, duration_ms=int(job.audio_duration_ms),
+                min_gap_ms=20, min_duration_ms=300, max_cps=22.0,
+            )
             srt_text = build_srt(cues)
             txt_text = build_plain_text([c.text or "" for c in chunks])
             cue_count = len(cues)

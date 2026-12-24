@@ -550,3 +550,45 @@ def test_real_subprocess_kill_recovery_uncertain_confirm_and_orphan_cleanup(work
     # 启动清理：崩溃遗留的本应用临时目录删除（只清理带 marker 的本应用目录）
     assert cleanup_orphan_workdirs(work_tmp / "work") >= 1
     assert list((work_tmp / "work").iterdir()) == []
+
+
+def test_acoustic_cache_prevents_second_full_decode(work_tmp, monkeypatch):
+    import framevoice.core.pipeline as pipeline_module
+    from framevoice.core.acoustic import AcousticFeatures
+
+    feats = AcousticFeatures(
+        frame_ms=10,
+        db=tuple(-20.0 for _ in range(50)),
+        onset=tuple(0.1 for _ in range(50)),
+        active=tuple(True for _ in range(50)),
+        nuclei_times_ms=(100, 200),
+        nuclei_strengths=(5.0, 6.0),
+        flatness=tuple(0.05 for _ in range(50)),
+        band_db=tuple(-30.0 for _ in range(50)),
+    )
+    decode_calls = []
+    monkeypatch.setattr(
+        pipeline_module, "decode_pcm",
+        lambda *a, **kw: (decode_calls.append(1) or (b"\0\1" * 4000)),
+    )
+    monkeypatch.setattr(pipeline_module, "acoustic_features_from_pcm", lambda pcm, **kw: feats)
+
+    _repo, p1 = make_pipeline(work_tmp / "inst1")
+    monkeypatch.setattr(p1, "_ac_cache_dir", lambda: work_tmp / "shared_ac")
+    fake_source = Path(work_tmp / "video.mp4").resolve()
+    got1 = p1._get_or_build_acoustic(fake_source, 1000, 12345, 60000, threading.Event())
+    assert got1 is not None and len(decode_calls) == 1
+    assert list(work_tmp.glob("shared_ac/*.fvac"))
+
+    # 全新实例（无内存缓存）命中磁盘缓存，不应再触发全片解码
+    _repo2, p2 = make_pipeline(work_tmp / "inst2")
+    monkeypatch.setattr(p2, "_ac_cache_dir", lambda: work_tmp / "shared_ac")
+    got2 = p2._get_or_build_acoustic(fake_source, 1000, 12345, 60000, threading.Event())
+    assert got2 is not None
+    assert len(decode_calls) == 1  # 仍为 1 次
+    assert list(got2.db) == list(feats.db)
+    assert got2.nuclei_times_ms == (100, 200)
+
+    # 文件大小变化（不同媒体）则缓存失效、重新解码
+    got3 = p2._get_or_build_acoustic(fake_source, 2000, 12345, 60000, threading.Event())
+    assert got3 is not None and len(decode_calls) == 2

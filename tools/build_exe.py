@@ -57,6 +57,7 @@ def main() -> int:
         "--name", "帧语",
         "--icon", str(ROOT / "assets" / "app.ico"),
         "--add-data", f"{ROOT / 'assets'};assets",
+        "--add-data", f"{ROOT / 'framevoice' / 'native' / 'silero_vad.bin'};framevoice/native",
         "--hidden-import", "framevoice.native.framevoice_native",
         "--add-binary", f"{tools.ffmpeg};assets/bin",
         "--add-binary", f"{tools.ffprobe};assets/bin",

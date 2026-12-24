@@ -57,9 +57,19 @@ from .theme import (
 
 def repolish(widget: QWidget) -> None:
     style = widget.style()
-    style.unpolish(widget)
-    style.polish(widget)
+    if style is not None:
+        style.unpolish(widget)
+        style.polish(widget)
     widget.update()
+
+
+def set_style_property(widget: QWidget, name: str, value) -> bool:
+    """属性真正变化时才 setProperty + repolish；高频进度刷新时避免反复重算样式表。"""
+    if widget.property(name) == value:
+        return False
+    widget.setProperty(name, value)
+    repolish(widget)
+    return True
 
 
 def format_duration_ms(ms: int | None) -> str:
@@ -613,24 +623,28 @@ class FileCard(QFrame):
 
     @staticmethod
     def _configure_button(btn: QPushButton, text: str, css_class: str, visible: bool) -> None:
-        btn.setText(text)
-        btn.setProperty("class", css_class)
-        btn.setVisible(visible)
-        repolish(btn)
+        if btn.text() != text:
+            btn.setText(text)
+        changed = btn.property("class") != css_class
+        if changed:
+            btn.setProperty("class", css_class)
+        if btn.isVisible() != visible:
+            btn.setVisible(visible)
+        if changed:
+            repolish(btn)
 
     def update_from_task(self, task: Any) -> None:
         self._task = task
         state = getattr(task, "state", "waiting")
-        self.setProperty("state", state)
-        repolish(self)
+        set_style_property(self, "state", state)
 
         suffix = Path(task.name).suffix.lower()
         ext = suffix.lstrip(".").upper()[:4] if suffix else "FILE"
         self.badge.setText(ext or "FILE")
-        self.badge.setProperty(
-            "mediaKind", "audio" if suffix in constants.SUPPORTED_AUDIO_EXTENSIONS else "video"
+        set_style_property(
+            self.badge, "mediaKind",
+            "audio" if suffix in constants.SUPPORTED_AUDIO_EXTENSIONS else "video",
         )
-        repolish(self.badge)
         self.name_label.setFullText(task.name)
 
         meta_parts = []
@@ -729,13 +743,11 @@ class FileCard(QFrame):
             btn_remove_visible = True
 
         self.status_label.setText(status)
-        self.status_label.setProperty("tone", tone)
-        repolish(self.status_label)
+        set_style_property(self.status_label, "tone", tone)
         detail = str(detail or "").strip()
         self.detail_label.setText(detail)
-        self.detail_label.setProperty("tone", detail_tone)
+        set_style_property(self.detail_label, "tone", detail_tone)
         self.detail_label.setVisible(bool(detail))
-        repolish(self.detail_label)
         self.progress.setVisible(progress_visible)
         self.progress.setValue(progress_value)
         self._configure_button(self.btn_primary, *btn_primary)

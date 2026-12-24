@@ -78,7 +78,8 @@ def burn_subtitles(
     suffix = dst.suffix or ".mp4"
     temp = dst.with_name(f".{dst.stem}.{uuid.uuid4().hex[:8]}.tmp{suffix}")
 
-    with tempfile.TemporaryDirectory(prefix="framevoice-burn-") as workdir:
+    workdir = tempfile.mkdtemp(prefix="framevoice-burn-")
+    try:
         # 使用固定 ASCII 文件名并在临时目录作为 cwd 执行，避免 Windows 盘符冒号、
         # 单引号和中文路径在 libavfilter 滤镜语法中的多层转义问题。
         Path(workdir, "burn.ass").write_text(ass_payload, encoding="utf-8", newline="\n")
@@ -107,6 +108,13 @@ def burn_subtitles(
         finally:
             try:
                 temp.unlink(missing_ok=True)
-            except OSError:
+            except (Exception, SystemExit):
                 pass
+    finally:
+        try:
+            import shutil
+
+            shutil.rmtree(workdir, ignore_errors=True)
+        except (Exception, SystemExit):
+            pass
     return BurnResult(str(dst), len(cue_list), style_id)

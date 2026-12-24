@@ -24,6 +24,8 @@ static PyMethodDef Methods[] = {
     {"timeline_match_pauses", fv_timeline_match_pauses, METH_VARARGS, "Globally match timeline boundaries to acoustic pauses."},
     {"timeline_reconstruct", fv_timeline_reconstruct, METH_VARARGS, "Interpolate timeline boundaries and snap them to energy valleys."},
     {"align_words_cues", fv_align_words_cues, METH_VARARGS, "Batch approximate word timing alignment within subtitle cues."},
+    {"analyze_acoustic", fv_analyze_acoustic, METH_VARARGS, "Compute 10ms acoustic features, VAD mask and syllable nuclei from PCM."},
+    {"silero_vad", fv_silero_vad, METH_VARARGS, "Run Silero VAD neural voice activity detection on PCM with exported weights."},
     {"search_texts", fv_search_texts, METH_VARARGS, "Stateless subtitle substring search compatibility helper."},
     {nullptr, nullptr, 0, nullptr},
 };

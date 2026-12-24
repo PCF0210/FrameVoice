@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import json
 
+import pytest
+
 from framevoice.core.media import EnergyEnvelope
 from framevoice.core.subtitles import Cue
 from framevoice.core.word_align import (

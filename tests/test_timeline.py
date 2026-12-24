@@ -220,3 +220,176 @@ def test_native_and_python_timeline_alignment_agree(monkeypatch):
 def test_get_aligner_unknown_raises():
     with pytest.raises(TimelineError):
         get_aligner("does-not-exist")
+
+
+def _speech_like_pcm(clause_rates, *, sentence_pause_ms=480, gap_ms=45, rate=8000):
+    """按分句语速合成音节脉冲 PCM，并返回 (pcm, total_ms, 真值逗号边界)。"""
+    import math
+    from array import array
+
+    syllables = []
+    t = 300
+    clauses = []
+    for ci, (text, base_ms) in enumerate(clause_rates):
+        first = len(syllables)
+        for idx in range(len(text)):
+            dur = base_ms + (idx % 3) * 6
+            syllables.append((t, dur))
+            t += dur + gap_ms
+        clauses.append((first, len(syllables) - 1))
+        if ci == len(clause_rates) - 1:
+            t += sentence_pause_ms
+    total_ms = t + 300
+    n = int(rate * total_ms / 1000)
+    buf = [0.0] * n
+    for idx, (start_ms, dur_ms) in enumerate(syllables):
+        i0 = int(start_ms * rate / 1000)
+        i1 = int((start_ms + dur_ms) * rate / 1000)
+        length = max(1, i1 - i0)
+        f0 = 170.0 + 15.0 * (idx % 5)
+        for i in range(max(0, i0), min(n, i1)):
+            phase = (i - i0) / rate
+            env = math.sin(math.pi * (i - i0) / length) ** 0.7
+            buf[i] += 0.16 * env * (
+                math.sin(2 * math.pi * f0 * phase)
+                + 0.6 * math.sin(2 * math.pi * 2.0 * f0 * phase)
+                + 0.3 * math.sin(2 * math.pi * 3.0 * f0 * phase)
+            )
+    samples = array("h")
+    for i, v in enumerate(buf):
+        noise = 0.0012 if i % 2 else -0.0012
+        samples.append(max(-32767, min(32767, int((v + noise) * 32767))))
+    truths = []
+    for k in range(1, len(clauses)):
+        prev_last = clauses[k - 1][1]
+        next_first = clauses[k][0]
+        prev_end = syllables[prev_last][0] + syllables[prev_last][1]
+        next_start = syllables[next_first][0]
+        truths.append((prev_end + next_start) // 2)
+    return samples.tobytes(), total_ms, truths
+
+
+def test_silence_aware_syllable_nuclei_improve_intra_sentence_boundaries():
+    import framevoice.core.media as media_module
+    from framevoice.core.acoustic import acoustic_features_from_pcm
+
+    if media_module._native is None or not hasattr(media_module._native, "analyze_acoustic"):
+        pytest.skip("C++ native acoustic extension not built on this machine")
+    clauses = [
+        ("第一句话在这里说得真的是特别特别慢", 270),
+        ("第二句话突然就加快了语速变得非常快", 140),
+    ]
+    pcm, total_ms, truths = _speech_like_pcm(clauses)
+    feats = acoustic_features_from_pcm(pcm, sample_rate=8000)
+    assert feats is not None and len(feats.nuclei_times_ms) >= 20
+    text = "，".join(t for t, _ in clauses) + "。"
+    energy = feats.energy_envelope()
+    aligner = SilenceAwareAligner()
+    legacy = aligner.align(text, chunk_start_ms=0, chunk_end_ms=total_ms, pauses=[], energy=energy)
+    assert len(legacy) == 2
+    refined, confidences = aligner.align_with_confidence(
+        text, chunk_start_ms=0, chunk_end_ms=total_ms, pauses=[], energy=energy, acoustic=feats,
+    )
+    assert len(refined) == 2 and len(confidences) == 2
+    legacy_error = abs(legacy[0].end_ms - truths[0])
+    refined_error = abs(refined[0].end_ms - truths[0])
+    assert refined_error <= 120, (refined_error, refined[0].end_ms, truths[0])
+    assert refined_error < legacy_error
+    # 音节核细化边界：置信度应明显高于纯插值
+    assert all(c >= 0.7 for c in confidences)
+    # 上一条结束落在间隙低谷，下一条起点经 onset 吸附可略向前移，但不重叠且贴近边界
+    assert 0 <= refined[1].start_ms - refined[0].end_ms <= 60
+    assert abs(refined[1].start_ms - truths[0]) <= 120
+
+
+def test_align_with_confidence_prefers_pause_anchors():
+    text = "第一句话。第二句话。"
+    aligner = SilenceAwareAligner()
+    cues, confidences = aligner.align_with_confidence(
+        text, chunk_start_ms=0, chunk_end_ms=10_000,
+        pauses=[Pause(3500, 6200)], max_line_chars=16, max_lines=1,
+    )
+    assert len(cues) == 2 and len(confidences) == 2
+    assert cues[0].end_ms == 3500 and cues[1].start_ms == 6200
+    assert all(c >= 0.85 for c in confidences)
+    # 权重基线没有音频证据，置信度应较低
+    weighted, weighted_conf = WeightedAligner().align_with_confidence(
+        text, chunk_start_ms=0, chunk_end_ms=10_000, max_line_chars=5, max_lines=1,
+    )
+    assert len(weighted) == len(weighted_conf) == 2
+    assert all(c < 0.5 for c in weighted_conf)
+
+
+def test_pause_priors_match_expected_duration_and_paths_agree(monkeypatch):
+    from framevoice.core import timeline as tl
+
+    aligner = SilenceAwareAligner()
+    # 边界 1 句中（期望 ~180ms），边界 2 句末（期望 ~380ms）
+    # 放置两组候选停顿：短停顿在 1600ms（160ms 长）、长停顿在 2400ms（400ms 长）
+    cands = [
+        tl._AcousticPause(1600, 1760, 0.5, 160, 1600.0),
+        tl._AcousticPause(2400, 2800, 0.5, 400, 2400.0),
+    ]
+    # 构造 n=3 的字幕，文本权重让语速偏离较小
+    cum = [0.0, 10.0, 20.0, 30.0]
+    strengths = [1, 2]
+    priors = [180.0, 380.0]
+    rate = 4000.0 / 30.0
+
+    matched_native = aligner._match_pauses(3, cum, rate, strengths, cands, priors)
+    # 关闭原生路径（纯 Python）对比逐位一致
+    native_saved = tl._media._native
+    monkeypatch.setattr(tl._media, "_native", None)
+    matched_py = aligner._match_pauses(3, cum, rate, strengths, cands, priors)
+    monkeypatch.setattr(tl._media, "_native", native_saved)
+    assert sorted(matched_native.keys()) == sorted(matched_py.keys())
+    for k in matched_native:
+        assert (matched_native[k].start_ms, matched_native[k].end_ms) == (
+            matched_py[k].start_ms, matched_py[k].end_ms
+        )
+    # 校验 reward 差异：符合先验时长的候选 reward 更高
+    assert aligner._pause_reward(1, cands[0], 180.0) > aligner._pause_reward(1, cands[1], 180.0)
+    assert aligner._pause_reward(2, cands[1], 380.0) > aligner._pause_reward(2, cands[0], 380.0)
+    # 无先验时与原公式完全一致
+    assert aligner._pause_reward(2, cands[1], 0.0) == pytest.approx(10.0 * cands[1].quality + 1.2 * 1.0)
+
+
+def test_polish_cues_invariants_and_random():
+    import random
+
+    from framevoice.core.timeline import polish_cues
+    from framevoice.core.subtitles import Cue
+
+    rng = random.Random(42)
+    for _ in range(200):
+        n = rng.randint(1, 40)
+        duration = rng.randint(2000, 60000)
+        t = rng.randint(0, 200)
+        cues = []
+        for i in range(n):
+            start = t + rng.randint(-80, 80)
+            dur = rng.randint(20, 1500)
+            text = "测试文本" * rng.randint(1, 5) + str(i)
+            cues.append(Cue(start, start + dur, text))
+            t += rng.randint(0, 900)
+        out = polish_cues(cues, duration_ms=duration, min_gap_ms=20, min_duration_ms=300)
+        assert len(out) == n
+        assert [c.text for c in out] == [c.text for c in sorted(cues, key=lambda c: c.start_ms)]
+        prev_end = 0
+        for c in out:
+            assert 0 <= c.start_ms < c.end_ms <= duration
+            assert c.start_ms >= prev_end  # 绝不重叠
+            prev_end = c.end_ms
+
+
+def test_silero_pause_candidates_respect_calibration():
+    import framevoice.core.media as media_module
+    from framevoice.core.acoustic import AcousticFeatures
+    from framevoice.core.silero_vad import silero_pause_intervals
+
+    # 低概率区间提取本身正确（间隔短则合并，过短则丢弃）
+    probs = [0.9] * 10 + [0.1] * 10 + [0.9] * 5 + [0.1] * 12 + [0.9] * 20
+    gaps = silero_pause_intervals(probs, 10, threshold=0.4, min_duration_ms=70, merge_gap_ms=30)
+    assert gaps == [(100, 200), (250, 370)], gaps
+    merged = silero_pause_intervals(probs, 10, threshold=0.4, min_duration_ms=70, merge_gap_ms=60)
+    assert merged == [(100, 370)], merged

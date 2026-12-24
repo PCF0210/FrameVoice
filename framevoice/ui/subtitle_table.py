@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
 from PySide6.QtGui import QBrush, QColor
 from PySide6.QtWidgets import QTableView
@@ -10,6 +12,42 @@ from ..core.subtitle_edit import format_timecode
 from ..common.i18n import localize_issue_message, tr
 
 _HEADERS = ("#", "开始", "结束", "字幕文本", "检查")
+_QUALITY_ROLES = [
+    Qt.ItemDataRole.DisplayRole,
+    Qt.ItemDataRole.ToolTipRole,
+    Qt.ItemDataRole.ForegroundRole,
+]
+_ROW_ROLES = [
+    Qt.ItemDataRole.DisplayRole,
+    Qt.ItemDataRole.EditRole,
+    Qt.ItemDataRole.ToolTipRole,
+    Qt.ItemDataRole.ForegroundRole,
+    Qt.ItemDataRole.BackgroundRole,
+]
+
+# 视图每次重绘都会为每个单元格请求画刷；复用同一批 QBrush，避免反复分配 QColor。
+_BRUSH_CACHE: dict[str, QBrush] = {}
+_EMPTY_BRUSH: QBrush | None = None
+
+
+def _brush(color: str) -> QBrush:
+    brush = _BRUSH_CACHE.get(color)
+    if brush is None:
+        brush = QBrush(QColor(color))
+        _BRUSH_CACHE[color] = brush
+    return brush
+
+
+def _empty_brush() -> QBrush:
+    global _EMPTY_BRUSH
+    if _EMPTY_BRUSH is None:
+        _EMPTY_BRUSH = QBrush()
+    return _EMPTY_BRUSH
+
+
+@lru_cache(maxsize=8192)
+def _timecode(ms: int) -> str:
+    return format_timecode(ms)
 
 
 def _localized_headers() -> tuple[str, ...]:
@@ -75,14 +113,17 @@ class SubtitleTableModel(QAbstractTableModel):
             if col == 0:
                 return str(row + 1)
             if col == 1:
-                return format_timecode(cue.start_ms)
+                return _timecode(cue.start_ms)
             if col == 2:
-                return format_timecode(cue.end_ms)
+                return _timecode(cue.end_ms)
             if col == 3:
-                return cue.text.replace("\n", " / ")
+                return cue.text.replace("\n", " / ") if "\n" in cue.text else cue.text
             if col == 4:
                 issues = self._issues(row)
-                errors = sum(1 for i in issues if i.severity == "error")
+                errors = 0
+                for issue in issues:
+                    if issue.severity == "error":
+                        errors += 1
                 warnings = len(issues) - errors
                 if errors:
                     return f"✕ {errors}"
@@ -94,21 +135,24 @@ class SubtitleTableModel(QAbstractTableModel):
                 return cue.text
             if col == 4:
                 issues = self._issues(row)
-                return "\n".join(localize_issue_message(i) for i in issues) or tr("格式正常", "Format OK")
+                if not issues:
+                    return tr("格式正常", "Format OK")
+                return "\n".join(localize_issue_message(i) for i in issues)
         elif role == Qt.ItemDataRole.ForegroundRole:
             if col == 0:
-                return QBrush(QColor("#8FB0A1"))
+                return _brush("#8FB0A1")
             if col == 4:
                 issues = self._issues(row)
-                if any(i.severity == "error" for i in issues):
-                    return QBrush(QColor("#FF9A94"))
-                if issues:
-                    return QBrush(QColor("#F6C16B"))
-                return QBrush(QColor("#84E8B8"))
+                if not issues:
+                    return _brush("#84E8B8")
+                for issue in issues:
+                    if issue.severity == "error":
+                        return _brush("#FF9A94")
+                return _brush("#F6C16B")
         elif role == Qt.ItemDataRole.BackgroundRole:
             if row == getattr(self._editor, "_active_index", -1):
-                return QBrush(QColor("#18362D"))
-            return QBrush()
+                return _brush("#18362D")
+            return _empty_brush()
         elif role == Qt.ItemDataRole.TextAlignmentRole:
             if col in (0, 4):
                 return int(Qt.AlignmentFlag.AlignCenter)
@@ -148,20 +192,33 @@ class SubtitleTableModel(QAbstractTableModel):
             if view < 0:
                 return
             self.dataChanged.emit(
-                self.index(view, 0), self.index(view, len(_HEADERS) - 1),
-                [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.EditRole, Qt.ItemDataRole.ToolTipRole,
-                 Qt.ItemDataRole.ForegroundRole, Qt.ItemDataRole.BackgroundRole],
+                self.index(view, 0), self.index(view, len(_HEADERS) - 1), _ROW_ROLES,
             )
 
-    def refresh_quality(self) -> None:
+    def refresh_quality(self, rows: list[int] | tuple[int, ...] | None = None) -> None:
+        """刷新质量检查列；给出变化行时只通知这些行（合并连续区间）。"""
         if not self._editor.cues:
             return
-        if self.rowCount() <= 0:
+        count = self.rowCount()
+        if count <= 0:
             return
-        self.dataChanged.emit(
-            self.index(0, 4), self.index(self.rowCount() - 1, 4),
-            [Qt.ItemDataRole.DisplayRole, Qt.ItemDataRole.ToolTipRole, Qt.ItemDataRole.ForegroundRole],
-        )
+        if rows is None:
+            self.dataChanged.emit(self.index(0, 4), self.index(count - 1, 4), _QUALITY_ROLES)
+            return
+        views = sorted({self.view_row(r) for r in rows if self.view_row(r) >= 0})
+        if not views:
+            return
+        if len(views) * 4 >= count:
+            self.dataChanged.emit(self.index(0, 4), self.index(count - 1, 4), _QUALITY_ROLES)
+            return
+        start = prev = views[0]
+        for view in views[1:]:
+            if view == prev + 1:
+                prev = view
+                continue
+            self.dataChanged.emit(self.index(start, 4), self.index(prev, 4), _QUALITY_ROLES)
+            start = prev = view
+        self.dataChanged.emit(self.index(start, 4), self.index(prev, 4), _QUALITY_ROLES)
 
     def refresh_background(self, *rows: int) -> None:
         for row in {r for r in rows if 0 <= r < len(self._editor.cues)}:

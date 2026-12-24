@@ -147,6 +147,13 @@ class PipelineWorker(QThread):
         self.cancel_event = threading.Event()
 
     def run(self) -> None:  # noqa: D401
+        # 无论后台发生何种异常，都保证发出 all_done，避免主窗口 _processing 永久卡住。
+        try:
+            self._run_jobs()
+        finally:
+            self.all_done.emit()
+
+    def _run_jobs(self) -> None:
         repo = CheckpointRepository(self._repo_path)
         try:
             repo.ensure_schema()
@@ -159,7 +166,6 @@ class PipelineWorker(QThread):
             )
             for job in self._jobs:
                 self.message.emit(job["task_id"], "error", msg)
-            self.all_done.emit()
             return
 
         for job in self._jobs:
@@ -201,7 +207,6 @@ class PipelineWorker(QThread):
             self.message.emit(task_id, "outcome", outcome)
             if self.cancel_event.is_set():
                 break
-        self.all_done.emit()
 
 
 class MainWindow(QMainWindow):

@@ -19,10 +19,22 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable
 
-try:
-    import numpy as _np
-except Exception:  # pragma: no cover - 无 NumPy 时保留纯 Python 回退
-    _np = None
+# NumPy 仅在原生扩展不可用且真正需要分析 PCM 时才按需导入，避免拖慢应用启动；
+# 外部（含测试）仍可把 media._np 显式设为 None 来强制纯 Python 回退。
+_NP_UNSET = object()
+_np: object = _NP_UNSET
+
+
+def _numpy_module():
+    global _np
+    if _np is _NP_UNSET:
+        try:
+            import numpy as numpy_module
+        except Exception:  # pragma: no cover - 无 NumPy 时保留纯 Python 回退
+            numpy_module = None
+        _np = numpy_module
+    return _np
+
 
 from ..native.version import NATIVE_VERSION as EXPECTED_NATIVE_VERSION
 
@@ -122,6 +134,14 @@ class EnergyEnvelope:
     db: tuple[float, ...]
     peak: tuple[float, ...] = ()
     active: tuple[bool, ...] = ()
+
+    def db_bytes(self) -> bytes:
+        """本机字节序 float64 原始字节；首次调用后缓存，供 C++ 能量分析反复复用。"""
+        cached = self.__dict__.get("_db_bytes")
+        if cached is None:
+            cached = array("d", self.db).tobytes()
+            object.__setattr__(self, "_db_bytes", cached)
+        return cached
 
 
 @dataclass(frozen=True)
@@ -433,6 +453,75 @@ def detect_silences(
     )
 
 
+def decode_pcm(
+    path: str | os.PathLike,
+    tools: MediaTools | None = None,
+    *,
+    sample_rate: int = 8000,
+    timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+) -> bytes:
+    """用 FFmpeg 解码为单声道 16-bit 小端 PCM，供停顿、能量、声学特征与 Silero 共同复用。"""
+    if sample_rate <= 0:
+        raise ValueError("sample_rate 必须为正数")
+    tools = tools or resolve_tools()
+    args = [
+        tools.ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error", "-i", str(path),
+        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate),
+        "-f", "s16le", "-",
+    ]
+    if cancel_event is not None and cancel_event.is_set():
+        raise MediaCancelled("已取消")
+    try:
+        proc = subprocess.run(
+            args,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=timeout,
+            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise MediaError("音频解码超时") from exc
+    except OSError as exc:
+        raise MediaError(f"启动音频解码失败：{exc}") from exc
+    if cancel_event is not None and cancel_event.is_set():
+        raise MediaCancelled("已取消")
+    code, stdout, stderr = int(proc.returncode), proc.stdout or b"", proc.stderr or b""
+    if code != 0:
+        raise MediaError("音频解码失败：" + _last_meaningful_line(_decode(stderr)))
+    if not stdout:
+        raise MediaError("音频解码没有得到采样数据")
+    return stdout[: len(stdout) // 2 * 2]
+
+
+def silences_from_energy(
+    energy: EnergyEnvelope,
+    duration_ms: int,
+    *,
+    noise_db: float = -35.0,
+    min_silence_s: float = 0.28,
+) -> list[Pause]:
+    """直接在已解码的能量包络上检测静音停顿，替代另跑一次 FFmpeg silencedetect。
+
+    通过把相对阈值压低到无效水平，使 C++ / Python 停顿检测按 ``noise_db`` 绝对阈值工作。
+    """
+    if duration_ms <= 0 or energy is None or not energy.db:
+        return []
+    gaps = energy_pauses(
+        energy,
+        0,
+        int(duration_ms),
+        min_duration_ms=max(10, int(round(min_silence_s * 1000))),
+        relative_drop_db=250.0,
+        floor_db=float(noise_db),
+        min_depth_db=0.0,
+        deep_duration_ms=10**9,
+        deep_depth_db=1000.0,
+    )
+    return normalize_pauses([(g.start_ms, min(int(duration_ms), g.end_ms)) for g in gaps], int(duration_ms))
+
+
 def analyze_energy_envelope(
     path: str | os.PathLike,
     tools: MediaTools | None = None,
@@ -445,33 +534,7 @@ def analyze_energy_envelope(
     """用 FFmpeg 解码低采样率 PCM 并计算短时 RMS 能量包络（纯轻量 CPU 计算）。"""
     if sample_rate <= 0 or frame_ms <= 0:
         raise ValueError("sample_rate / frame_ms 必须为正数")
-    tools = tools or resolve_tools()
-    args = [
-        tools.ffmpeg, "-hide_banner", "-nostats", "-nostdin", "-loglevel", "error", "-i", str(path),
-        "-vn", "-map", "0:a:0", "-ac", "1", "-ar", str(sample_rate),
-        "-f", "s16le", "-",
-    ]
-    if cancel_event is not None and cancel_event.is_set():
-        raise MediaCancelled("已取消")
-    try:
-        # 原始 PCM 输出可能超过管道缓冲，使用一次性 communicate 更稳定，避免重复超时轮询。
-        proc = subprocess.run(
-            args,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=timeout,
-            creationflags=_CREATE_NO_WINDOW if os.name == "nt" else 0,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise MediaError("音频能量分析超时") from exc
-    except OSError as exc:
-        raise MediaError(f"启动音频能量分析失败：{exc}") from exc
-    if cancel_event is not None and cancel_event.is_set():
-        raise MediaCancelled("已取消")
-    code, stdout, stderr = int(proc.returncode), proc.stdout or b"", proc.stderr or b""
-    if code != 0:
-        raise MediaError("音频能量分析失败：" + _last_meaningful_line(_decode(stderr)))
+    stdout = decode_pcm(path, tools, sample_rate=sample_rate, timeout=timeout, cancel_event=cancel_event)
     return energy_envelope_from_pcm(stdout, sample_rate=sample_rate, frame_ms=frame_ms)
 
 
@@ -500,15 +563,16 @@ def energy_envelope_from_pcm(
             frame_ms=int(frame_ms), db=levels_tuple, peak=peaks_tuple,
             active=tuple(v >= threshold for v in levels_tuple),
         )
-    if _np is not None and len(samples) >= frame_samples:
+    numpy_module = _numpy_module()
+    if numpy_module is not None and len(samples) >= frame_samples:
         # NumPy 向量化：一次完成全部帧的 RMS、真实峰值和 dB 计算。
-        raw = _np.frombuffer(stdout[:usable], dtype="<i2").astype(_np.float32)
+        raw = numpy_module.frombuffer(stdout[:usable], dtype="<i2").astype(numpy_module.float32)
         count = len(raw) // frame_samples
         frames = raw[: count * frame_samples].reshape(count, frame_samples)
-        rms_values = _np.sqrt(_np.mean(frames * frames, axis=1))
-        levels_arr = 20.0 * _np.log10(_np.maximum(rms_values, 1.0) / 32768.0)
-        peak_values = _np.minimum(1.0, _np.max(_np.abs(frames), axis=1) / 32768.0)
-        peak_db = float(_np.max(levels_arr)) if len(levels_arr) else -120.0
+        rms_values = numpy_module.sqrt(numpy_module.mean(frames * frames, axis=1))
+        levels_arr = 20.0 * numpy_module.log10(numpy_module.maximum(rms_values, 1.0) / 32768.0)
+        peak_values = numpy_module.minimum(1.0, numpy_module.max(numpy_module.abs(frames), axis=1) / 32768.0)
+        peak_db = float(numpy_module.max(levels_arr)) if len(levels_arr) else -120.0
         threshold = max(-60.0, peak_db - 38.0)
         return EnergyEnvelope(
             frame_ms=int(frame_ms),
@@ -696,7 +760,7 @@ def cleanup_waveform_cache(
                 path.unlink()
                 removed += 1
                 continue
-            except OSError:
+            except (OSError, SystemExit):
                 pass
         entries.append((mtime, path))
     entries.sort(key=lambda item: item[0], reverse=True)
@@ -704,7 +768,7 @@ def cleanup_waveform_cache(
         try:
             path.unlink()
             removed += 1
-        except OSError:
+        except (OSError, SystemExit):
             pass
     return removed
 
@@ -730,9 +794,8 @@ def energy_valleys(
     if last < first:
         return ()
     if _native is not None and sys.byteorder == "little":
-        raw_doubles = array("d", levels).tobytes()
         found = _native.find_energy_valleys(
-            raw_doubles, int(frame), int(start_ms), int(end_ms),
+            energy.db_bytes(), int(frame), int(start_ms), int(end_ms),
             int(win), int(min_sep_ms), float(min_drop_db),
         )
         return tuple(EnergyValley(int(t), float(db)) for t, db in found)
@@ -786,9 +849,8 @@ def energy_pauses(
     frame = int(energy.frame_ms)
     levels = energy.db
     if _native is not None and sys.byteorder == "little" and hasattr(_native, "find_energy_pauses"):
-        raw_doubles = array("d", levels).tobytes()
         found = _native.find_energy_pauses(
-            raw_doubles, frame, int(start_ms), int(end_ms),
+            energy.db_bytes(), frame, int(start_ms), int(end_ms),
             int(min_duration_ms), float(relative_drop_db), float(floor_db),
             float(min_depth_db), int(deep_duration_ms), float(deep_depth_db),
         )

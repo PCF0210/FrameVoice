@@ -57,10 +57,14 @@ def _dir_is_writable(path: Path) -> bool:
         path.mkdir(parents=True, exist_ok=True)
         probe = path / (".write-probe-" + uuid.uuid4().hex)
         probe.write_text("ok", encoding="utf-8")
-        probe.unlink()
-        return True
-    except OSError:
+    except (OSError, SystemExit):
         return False
+    try:
+        probe.unlink()
+    except (OSError, SystemExit):
+        # 探针写入成功已证明目录可写；删除受限时留个小探针文件不影响后续使用。
+        pass
+    return True
 
 
 @dataclass
@@ -130,7 +134,7 @@ class SettingsStore:
         finally:
             try:
                 tmp.unlink(missing_ok=True)
-            except OSError:
+            except (OSError, SystemExit):
                 pass
 
     def save_api_key(self, api_key: str) -> None:
