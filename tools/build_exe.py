@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,23 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
+
+
+def _material_ffmpeg_binary(exe: str, name: str) -> str:
+    """返回真实可执行文件路径，避开 Chocolatey 的 shim 转发壳（几十 KB，复制后无法定位本体）。"""
+    resolved = Path(exe).resolve()
+    candidates = [resolved]
+    choco_lib = Path(os.environ.get("ChocolateyInstall", r"C:\ProgramData\chocolatey")) / "lib"
+    if choco_lib.is_dir():
+        for pkg_dir in sorted(choco_lib.glob("ffmpeg*")):
+            candidates.extend(sorted(pkg_dir.rglob(name + ".exe")))
+    for cand in candidates:
+        try:
+            if cand.is_file() and cand.stat().st_size >= 5 * 1024 * 1024:
+                return str(cand.resolve())
+        except OSError:
+            continue
+    return str(resolved)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -35,8 +53,10 @@ def main(argv: list[str] | None = None) -> int:
     tools = resolve_tools()
     # 解引用符号链接（例如 Chocolatey 的 chocolatey\bin\ffmpeg.exe 是指向 ..\lib\... 的相对链接），
     # 否则 PyInstaller 会把相对链接原样打进 assets/bin，安装到非原目录后链接失效。
-    ffmpeg_real = str(Path(tools.ffmpeg).resolve())
-    ffprobe_real = str(Path(tools.ffprobe).resolve())
+    ffmpeg_real = _material_ffmpeg_binary(tools.ffmpeg, "ffmpeg")
+    ffprobe_real = _material_ffmpeg_binary(tools.ffprobe, "ffprobe")
+    print("打包 FFmpeg：", ffmpeg_real)
+    print("打包 FFprobe：", ffprobe_real)
     for label, exe in (("ffmpeg", ffmpeg_real), ("ffprobe", ffprobe_real)):
         if not Path(exe).is_file():
             print(f"找不到 {label}：{exe}")
