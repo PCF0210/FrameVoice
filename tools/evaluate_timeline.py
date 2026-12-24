@@ -590,8 +590,10 @@ def render_markdown(result: EvaluationResult) -> str:
             "| --- | --- | --- | --- | --- | --- | --- | --- |",
         ]
         for w in result.worst:
+            ref_cell = str(w["ref_text"]).replace("|", "\\|")
+            pred_cell = str(w["pred_text"]).replace("|", "\\|")
             lines.append(
-                f"| #{w['ref_index']} | {str(w['ref_text']).replace('|', '\\|')} | {str(w['pred_text']).replace('|', '\\|')} | "
+                f"| #{w['ref_index']} | {ref_cell} | {pred_cell} | "
                 f"{w['ref_start_ms']}–{w['ref_end_ms']} | {w['predicted_start_ms']}–{w['predicted_end_ms']} | "
                 f"{w['start_err_ms']} | {w['end_err_ms']} | {w['kind']} |"
             )

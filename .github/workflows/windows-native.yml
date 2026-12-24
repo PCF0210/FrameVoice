@@ -51,6 +51,15 @@ jobs:
           python -m pip install -r requirements.lock
           python -m pip install "pytest==9.2.0" "Pillow>=10,<13"
 
+      - name: Ensure FFmpeg is available for media tests
+        shell: pwsh
+        run: |
+          if (-not (Get-Command ffmpeg -ErrorAction SilentlyContinue) -or -not (Get-Command ffprobe -ErrorAction SilentlyContinue)) {
+            choco install ffmpeg -y --no-progress
+          }
+          ffmpeg -version | Select-Object -First 1
+          ffprobe -version | Select-Object -First 1
+
       - name: Run full pytest suite
         # windows-latest 默认 Windows 桌面平台（部分测试依赖真实 HWND，不用 offscreen）。
         run: python -m pytest -q --tb=short
