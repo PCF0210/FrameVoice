@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import hashlib
+import logging
 import os
 import socket
 import threading
@@ -49,8 +50,28 @@ def _language_name(value: str) -> str | None:
     return None
 
 
+_log = logging.getLogger("framevoice.core.translation")
+
+
 class TranslationError(Exception):
-    """翻译请求、响应或校验失败；消息不包含密钥与请求头。"""
+    """翻译请求、响应或校验失败；消息不包含密钥与请求头。
+
+    retryable_safe=True 仅用于“确定未产生翻译结果”的场景（429 限流、503 繁忙、连接未建立），
+    避免重试已可能在服务端计费但超时/5xx 不确定的请求。
+    """
+
+    def __init__(
+        self,
+        message: str = "",
+        *,
+        status: int | None = None,
+        retryable_safe: bool = False,
+        retry_after_s: float | None = None,
+    ):
+        super().__init__(message)
+        self.status = status
+        self.retryable_safe = bool(retryable_safe)
+        self.retry_after_s = retry_after_s
 
 
 class TranslationCancelled(TranslationError):
@@ -207,6 +228,71 @@ def _parse_translations(content: str, expected_ids: list[int]) -> dict[int, str]
     return result
 
 
+def _retry_after_header(headers, cap: float = 15.0) -> float | None:
+    if headers is None:
+        return None
+    try:
+        value = headers.get("Retry-After")
+        if value is None:
+            return None
+        parsed = float(str(value).strip())
+        if parsed == parsed and parsed >= 0:
+            return min(parsed, cap)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return None
+
+
+def _http_translation_failure(exc: urllib.error.HTTPError, key: str) -> TranslationError:
+    status = int(exc.code)
+    try:
+        error_raw = exc.read(64 * 1024)
+    except Exception:
+        error_raw = b""
+    finally:
+        try:
+            exc.close()
+        except Exception:
+            pass
+    detail = ""
+    try:
+        data = json.loads(error_raw.decode("utf-8", "replace"))
+        error = data.get("error") if isinstance(data, dict) else None
+        detail = str(error.get("message") if isinstance(error, dict) else error or "")
+    except Exception:
+        detail = error_raw.decode("utf-8", "replace")[:240]
+    message = _safe_message(detail, key) or "请求被拒绝"
+    retry_after_s = _retry_after_header(getattr(exc, "headers", None)) if status == 429 else None
+    return TranslationError(
+        tr(
+            "翻译接口返回 HTTP {status}：{message}", "Translation endpoint returned HTTP {status}: {message}",
+            status=status, message=message,
+        ),
+        status=status,
+        retryable_safe=status in (429, 503),
+        retry_after_s=retry_after_s,
+    )
+
+
+def _network_translation_failure(exc: BaseException) -> TranslationError:
+    if isinstance(exc, urllib.error.URLError):
+        reason = exc.reason
+        if isinstance(reason, (TimeoutError, socket.timeout)):
+            return TranslationError(tr("翻译请求超时；结果可能已产生，请先检查再决定是否重试", "Translation request timed out; a result may already exist. Review before deciding whether to retry"))
+        if isinstance(reason, (ConnectionRefusedError, socket.gaierror)):
+            return TranslationError(
+                tr("无法连接翻译接口，请检查网络、代理或接口地址", "Could not connect to the translation endpoint; check your network, proxy or endpoint URL"),
+                retryable_safe=True,
+            )
+        return TranslationError(tr("无法连接翻译接口，请检查网络、代理或接口地址", "Could not connect to the translation endpoint; check your network, proxy or endpoint URL"))
+    if isinstance(exc, (TimeoutError, socket.timeout)):
+        return TranslationError(tr("翻译请求超时；结果可能已产生，请先检查再决定是否重试", "Translation request timed out; a result may already exist. Review before deciding whether to retry"))
+    return TranslationError(
+        tr("翻译网络请求失败：{error}", "Translation network request failed: {error}", error=_safe_message(exc, "")),
+        retryable_safe=False,
+    )
+
+
 def request_translations(
     texts: Sequence[str],
     *,
@@ -215,8 +301,16 @@ def request_translations(
     endpoint: str | None = None,
     model: str | None = None,
     timeout: float = 60.0,
+    max_retries: int = 0,
+    retry_base_delay: float = 0.6,
+    cancel_event: threading.Event | None = None,
 ) -> list[str]:
-    """单次批量翻译，返回与 texts 等长、同顺序的译文。"""
+    """批量翻译，返回与 texts 等长、同顺序的译文。
+
+    默认单次尝试（``max_retries=0``），供显式调用方精确控制请求次数；高层 ``translate_cues`` 默认开启 2 次安全重试。
+    自动重试只针对确定未产生结果的 429 / 503 / 连接未建立错误；超时和 5xx 结果不确定时不自动重发。
+    传入 ``cancel_event`` 后，等待响应与读取响应体期间均可在约 50ms 内中断并关闭已建立的连接。
+    """
     language_name = _language_name(target_language)
     if language_name is None:
         raise TranslationError(tr("不支持的翻译目标语言：{language}", "Unsupported translation target language: {language}", language=target_language))
@@ -263,35 +357,79 @@ def request_translations(
             "User-Agent": "FrameVoice-Translate/1.0",
         },
     )
-    try:
-        try:
-            with urllib.request.urlopen(request, timeout=float(timeout)) as response:
-                raw = response.read(4 * 1024 * 1024 + 1)
-        except urllib.error.HTTPError as exc:
+
+    def _do_http_once() -> bytes:
+        with urllib.request.urlopen(request, timeout=float(timeout)) as response:
+            raw_parts: list[bytes] = []
+            total = 0
+            while True:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise TranslationCancelled(tr("已取消翻译", "Translation cancelled"))
+                part = response.read(min(64 * 1024, 4 * 1024 * 1024 + 1 - total))
+                if not part:
+                    break
+                raw_parts.append(part)
+                total += len(part)
+                if total > 4 * 1024 * 1024:
+                    break
+            return b"".join(raw_parts)
+
+    total_attempts = max(1, int(max_retries) + 1)
+    raw = b""
+    for attempt in range(1, total_attempts + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+        box: dict[str, object] = {}
+
+        def _run() -> None:
             try:
-                error_raw = exc.read(64 * 1024)
-            except Exception:
-                error_raw = b""
-            detail = ""
-            try:
-                data = json.loads(error_raw.decode("utf-8", "replace"))
-                error = data.get("error") if isinstance(data, dict) else None
-                detail = str(error.get("message") if isinstance(error, dict) else error or "")
-            except Exception:
-                detail = error_raw.decode("utf-8", "replace")[:240]
-            message = _safe_message(detail, key) or "请求被拒绝"
-            raise TranslationError(tr(
-                "翻译接口返回 HTTP {status}：{message}", "Translation endpoint returned HTTP {status}: {message}",
-                status=int(exc.code), message=message,
-            )) from None
-    except urllib.error.URLError as exc:
-        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
-            raise TranslationError(tr("翻译请求超时；结果可能已产生，请先检查再决定是否重试", "Translation request timed out; a result may already exist. Review before deciding whether to retry")) from None
-        raise TranslationError(tr("无法连接翻译接口，请检查网络、代理或接口地址", "Could not connect to the translation endpoint; check your network, proxy or endpoint URL")) from None
-    except (TimeoutError, socket.timeout):
-        raise TranslationError(tr("翻译请求超时；结果可能已产生，请先检查再决定是否重试", "Translation request timed out; a result may already exist. Review before deciding whether to retry")) from None
-    except OSError as exc:
-        raise TranslationError(tr("翻译网络请求失败：{error}", "Translation network request failed: {error}", error=_safe_message(exc, key))) from None
+                box["raw"] = _do_http_once()
+            except BaseException as exc:  # 收集后在调用线程统一分类抛出
+                box["exc"] = exc
+            finally:
+                done.set()
+
+        done = threading.Event()
+        if cancel_event is None:
+            _run()
+        else:
+            worker = threading.Thread(target=_run, name="framevoice-translate-http", daemon=True)
+            worker.start()
+            while not done.wait(0.05):
+                if cancel_event.is_set():
+                    _log.info("translation request cancelled while awaiting response")
+                    raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+
+        exc = box.get("exc")
+        if exc is None:
+            raw = box.get("raw") if isinstance(box.get("raw"), bytes) else b""
+            break
+        if isinstance(exc, TranslationCancelled):
+            raise exc
+        mapped: TranslationError | None = None
+        if isinstance(exc, urllib.error.HTTPError):
+            mapped = _http_translation_failure(exc, key)
+        elif isinstance(exc, (urllib.error.URLError, TimeoutError, socket.timeout, OSError)):
+            mapped = _network_translation_failure(exc)
+        else:
+            raise exc
+
+        if mapped.retryable_safe and attempt < total_attempts:
+            delay = mapped.retry_after_s if mapped.retry_after_s is not None else float(retry_base_delay) * (2 ** (attempt - 1))
+            delay = min(15.0, max(0.0, float(delay)))
+            _log.warning(
+                "translation retry scheduled: attempt=%d/%d status=%s delay_s=%.2f",
+                attempt, total_attempts, mapped.status, delay,
+            )
+            if cancel_event is not None:
+                if cancel_event.wait(delay):
+                    raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+            elif delay > 0:
+                time.sleep(delay)
+            continue
+        _log.warning("translation failed: attempt=%d status=%s error=%s", attempt, mapped.status, str(mapped))
+        raise mapped
+
     if len(raw) > 4 * 1024 * 1024:
         raise TranslationError(tr("翻译接口响应过大，已拒绝处理", "The translation response was too large and was rejected"))
     try:
@@ -319,6 +457,8 @@ def translate_cues(
     cache: TranslationCache | None = None,
     on_cache_update: Callable[[TranslationCache], None] | None = None,
     cancel_event: threading.Event | None = None,
+    max_retries: int = 2,
+    retry_base_delay: float = 0.6,
 ) -> list[Cue]:
     """按批次翻译并保留时间；支持去重、持久化缓存、进度回调和批次间取消。
 
@@ -359,12 +499,18 @@ def translate_cues(
         progress(processed, len(cue_list))
 
     missing = list(pending)
+    _log.info(
+        "translation start: cues=%d target=%s model=%s cached=%d missing=%d max_retries=%d",
+        len(cue_list), canonical_target, resolved_model, len(cue_list) - len(pending), len(missing), int(max_retries),
+    )
     if missing and cancel_event is not None and cancel_event.is_set():
         raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
     for start in range(0, len(missing), size):
         if cancel_event is not None and cancel_event.is_set():
+            _log.info("translation cancelled between batches: processed=%d/%d", processed, len(cue_list))
             raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
         chunk = missing[start : start + size]
+        _log.debug("translation batch start: offset=%d size=%d", start, len(chunk))
         translations = request_translations(
             chunk,
             target_language=target_language,
@@ -372,6 +518,9 @@ def translate_cues(
             endpoint=endpoint,
             model=resolved_model,
             timeout=timeout,
+            max_retries=max_retries,
+            retry_base_delay=retry_base_delay,
+            cancel_event=cancel_event,
         )
         for source_text, translated in zip(chunk, translations):
             if cache is not None:
@@ -385,5 +534,7 @@ def translate_cues(
         if progress is not None:
             progress(processed, len(cue_list))
         if cancel_event is not None and cancel_event.is_set():
+            _log.info("translation cancelled after batch: processed=%d/%d", processed, len(cue_list))
             raise TranslationCancelled(tr("已取消翻译；已完成的批次已缓存", "Translation cancelled; completed batches remain cached"))
+    _log.info("translation completed: cues=%d", len(cue_list))
     return result

@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import ctypes
 import json
+import logging
 import os
 import subprocess
 import sys
 import tempfile
+import threading
 import traceback
 import uuid
 from datetime import datetime
@@ -111,6 +113,10 @@ def _write_crash_log(exc: BaseException) -> Path | None:
             + redact_text("".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
         )
         report.write_text(text, encoding="utf-8")
+        try:
+            logging.getLogger("framevoice.app").critical("unhandled exception; crash report=%s", report)
+        except Exception:
+            pass
         return report
     except Exception:
         return None
@@ -159,8 +165,12 @@ def _run_self_check(argv: list[str]) -> int:
         probe_file = probe_dir / "probe.txt"
         probe_file.write_text("ok", encoding="utf-8")
         ok = probe_file.read_text(encoding="utf-8") == "ok"
-        probe_file.unlink()
-        probe_dir.rmdir()
+        try:
+            probe_file.unlink()
+            probe_dir.rmdir()
+        except (OSError, SystemExit):
+            # 探针写入与读取已证明目录可写；个别环境限制删除文件时不把可写性误报为失败。
+            pass
         checks["tempdir"] = {"ok": ok, "path": str(base)}
     except Exception as exc:
         checks["tempdir"] = {"ok": False, "error": redact_text(exc)}
@@ -195,6 +205,29 @@ def main(argv: list[str] | None = None) -> int:
         return _run_self_check(list(args))
     _set_windows_app_id()
     app = QApplication(args)
+    from .common.logging_setup import setup_logging
+
+    log_path = setup_logging()
+    app_logger = logging.getLogger("framevoice.app")
+    app_logger.info(
+        "app starting: version=%s python=%s frozen=%s log_file=%s",
+        __version__, sys.version.split()[0], bool(getattr(sys, "frozen", False)), log_path,
+    )
+    prev_thread_hook = getattr(threading, "excepthook", None)
+
+    def _thread_excepthook(args):
+        app_logger.error(
+            "unhandled exception in thread %s: %r",
+            getattr(getattr(args, "thread", None), "name", "?"), args.exc_value,
+        )
+        if prev_thread_hook is not None:
+            prev_thread_hook(args)
+
+    try:
+        threading.excepthook = _thread_excepthook
+    except Exception:
+        pass
+    app.aboutToQuit.connect(lambda: app_logger.info("app quit"))
     set_language(SettingsStore().load().ui_language)
     app.setApplicationName(tr(APP_NAME, APP_NAME_EN))
     app.setApplicationDisplayName(tr(APP_DISPLAY_NAME, "FrameVoice · Video Subtitle Studio"))

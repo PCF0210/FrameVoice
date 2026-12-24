@@ -1,0 +1,9 @@
+# 运行时精确锁定依赖（可复现安装与 CI / EXE 打包使用）。
+# 生成自本机已验证运行环境（Python 3.12 / Windows x64），版本号与包元数据核对一致。
+# 适用平台：Windows x64，Python 3.11–3.13。
+# 升级依赖时请显式修改本文件并跑完整测试后再提交；日常开发也可用 requirements.txt 范围约束。
+PySide6==6.11.1
+PySide6-Addons==6.11.1
+PySide6-Essentials==6.11.1
+shiboken6==6.11.1
+numpy==2.4.6

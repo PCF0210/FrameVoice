@@ -7,20 +7,28 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import secrets
+import shlex
+import shutil
 import socket
 import ssl
+import subprocess
 import time
 import urllib.error
 import urllib.request
+import uuid
+import wave
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from ..common.security import redact_text
+
+_log = logging.getLogger("framevoice.core.asr")
 
 DEFAULT_ASR_ENDPOINT = "https://api.deepseek.com/v1/tools/asr"
 
@@ -86,8 +94,9 @@ def build_multipart(
     filename: str = "chunk_0001.wav",
     *,
     boundary: str | None = None,
+    fields: dict[str, str] | None = None,
 ) -> tuple[bytes, str]:
-    """构造只包含 file 字段的 multipart/form-data。"""
+    """构造 multipart/form-data；默认仅含 file 字段，传入 fields 时追加 model 等附加字段。"""
     if not audio_bytes:
         raise ValueError("音频数据不能为空")
     bom = boundary or ("----FrameVoiceBoundary" + secrets.token_hex(16))
@@ -98,8 +107,16 @@ def build_multipart(
         "Content-Type: audio/wav\r\n"
         "\r\n"
     ).encode("utf-8")
+    parts = [chunk, audio_bytes]
+    for key, value in (fields or {}).items():
+        clean_key = re.sub(r"[^A-Za-z0-9_-]", "", str(key))
+        clean_val = str(value).replace("\r", " ").replace("\n", " ")
+        if clean_key:
+            parts.append(
+                f'--{bom}\r\nContent-Disposition: form-data; name="{clean_key}"\r\n\r\n{clean_val}\r\n'.encode("utf-8")
+            )
     tail = f"\r\n--{bom}--\r\n".encode("utf-8")
-    return chunk + audio_bytes + tail, bom
+    return b"".join(parts) + tail, bom
 
 
 def _details_from_body(payload: object, raw: bytes) -> tuple[str, str, tuple[str, ...]]:
@@ -208,28 +225,39 @@ def request_asr(
     endpoint: str | None = None,
     filename: str = "chunk_0001.wav",
     timeout: float = 120.0,
+    model: str | None = None,
+    allow_openai_shape: bool = False,
+    fallback_duration_ms: int | None = None,
+    api_key_required: bool = True,
+    cancel_event: "object | None" = None,
 ) -> ASRResult:
     """发送一片 WAV 并返回校验后的结果。
 
-    本函数只发送一次，不做自动重试；重试策略在后续流水线层按 5.5 实现。
-    HTTP 非 2xx、网络异常与本机读超时都会抛出 ASRFailure。
+    本函数只发送一次，不做自动重试；重试策略在流水线层实现。
+    默认严格校验 DeepSeek 的 ``text / request_id / duration_ms``；设置 ``model`` 或
+    ``allow_openai_shape=True`` 后兼容 OpenAI ``/v1/audio/transcriptions``（可缺省
+    ``request_id`` 与 ``duration_ms``，时长用本地 WAV 时长回退）。
+    ``api_key_required=False`` 用于本地免密 OpenAI 兼容服务（如 Speaches / faster-whisper-server）。
     """
     key = (api_key or "").strip()
-    if not key:
+    if api_key_required and not key:
         raise ValueError("API Key 不能为空")
+    cancel_setter = getattr(cancel_event, "is_set", None)
+    if callable(cancel_setter) and cancel_setter():
+        raise ASRFailure("识别请求已取消", kind="cancelled", retryable=False)
     url = (endpoint or "").strip() or get_default_endpoint()
-    body, boundary = build_multipart(audio_bytes, filename=filename)
-    request = urllib.request.Request(
-        url,
-        data=body,
-        method="POST",
-        headers={
-            "Authorization": f"Bearer {key}",
-            "Content-Type": f"multipart/form-data; boundary={boundary}",
-            "Accept": "application/json",
-            "User-Agent": "FrameVoice-ASR/0.1",
-        },
-    )
+    model_name = (model or "").strip()
+    fields = {"model": model_name} if model_name else None
+    body, boundary = build_multipart(audio_bytes, filename=filename, fields=fields)
+    headers = {
+        "Content-Type": f"multipart/form-data; boundary={boundary}",
+        "Accept": "application/json",
+        "User-Agent": "FrameVoice-ASR/0.2",
+    }
+    if key:
+        headers["Authorization"] = f"Bearer {key}"
+    _log.debug("asr request start: host=%s bytes=%d model=%s", url.split("/")[2] if "//" in url else "local", len(body), model_name)
+    request = urllib.request.Request(url, data=body, method="POST", headers=headers)
     started = time.perf_counter()
     try:
         try:
@@ -297,15 +325,23 @@ def request_asr(
         )
     top_keys = tuple(str(k) for k in payload.keys())
     text = payload.get("text")
-    request_id = payload.get("request_id")
+    flexible = bool(allow_openai_shape or model_name)
+    request_id = payload.get("request_id") or payload.get("id")
     duration_ms = payload.get("duration_ms")
-    valid = (
-        isinstance(text, str)
-        and isinstance(request_id, str)
-        and isinstance(duration_ms, int)
+    valid_text = isinstance(text, str)
+    valid_rid = isinstance(request_id, str) and (bool(request_id) or flexible)
+    valid_dur = (
+        isinstance(duration_ms, int)
         and not isinstance(duration_ms, bool)
         and duration_ms >= 0
     )
+    if flexible and not valid_dur and fallback_duration_ms is not None:
+        duration_ms = int(fallback_duration_ms)
+        valid_dur = duration_ms >= 0
+    if flexible and not valid_rid:
+        request_id = f"http-{status}-{uuid.uuid4().hex[:12]}"
+        valid_rid = True
+    valid = valid_text and valid_rid and valid_dur
     if not valid:
         raise ASRFailure(
             "接口返回结构不符合预期（缺少 text / request_id / duration_ms），本次结果不确定。",
@@ -313,10 +349,150 @@ def request_asr(
             detail=f"keys={top_keys}",
             top_level_keys=top_keys,
         )
+    _log.debug("asr request ok: request_id=%s chars=%d elapsed_ms=%d", str(request_id)[:24], len(text), elapsed_ms)
     return ASRResult(
         text=text,
-        duration_ms=duration_ms,
-        request_id=request_id,
+        duration_ms=int(duration_ms),
+        request_id=str(request_id),
         http_status=status,
+        elapsed_ms=elapsed_ms,
+    )
+
+
+# ---------------------------------------------------------------------------
+# 本地离线命令行 ASR 后端（whisper.cpp / faster-whisper / SenseVoice 等命令行工具）
+# ---------------------------------------------------------------------------
+
+def _wav_duration_ms(wav_path: Path) -> int:
+    try:
+        with wave.open(str(wav_path), "rb") as wf:
+            rate = wf.getframerate() or 1
+            return round(wf.getnframes() * 1000 / rate)
+    except (OSError, wave.Error, EOFError):
+        return 0
+
+
+def _parse_command_tokens(template: str, wav_path: Path) -> list[str]:
+    tokens = shlex.split(str(template), posix=(os.name != "nt"))
+    clean: list[str] = []
+    replaced = False
+    wav_str = str(wav_path)
+    for tok in tokens:
+        t = tok
+        if os.name == "nt" and len(t) >= 2 and t.startswith('"') and t.endswith('"'):
+            t = t[1:-1]
+        if "{wav}" in t:
+            t = t.replace("{wav}", wav_str)
+            replaced = True
+        clean.append(t)
+    if not clean:
+        raise ValueError("本地 ASR 命令不能为空")
+    if not replaced:
+        clean.append(wav_str)
+    return clean
+
+
+def _parse_local_asr_output(stdout: bytes) -> str:
+    text = (stdout or b"").decode("utf-8", "replace").strip()
+    if not text:
+        return ""
+    # 兼容输出 JSON（{"text": "..."} 或 segments 列表）的本地识别工具
+    first = text.lstrip()[:1]
+    if first in ("{", "["):
+        try:
+            data = json.loads(text)
+        except ValueError:
+            return text
+        if isinstance(data, dict) and isinstance(data.get("text"), str):
+            return data["text"].strip()
+        if isinstance(data, list):
+            segs = [str(s.get("text", "")) for s in data if isinstance(s, dict) and s.get("text")]
+            if segs:
+                return "".join(segs).strip()
+    return text
+
+
+def request_local_asr(
+    wav_path: str | os.PathLike,
+    command: str,
+    *,
+    timeout: float = 600.0,
+    cancel_event: "object | None" = None,
+) -> ASRResult:
+    """用本地命令行工具离线识别 WAV（不联网、不需要 API Key）。
+
+    命令模板中的 ``{wav}`` 会替换为实际 WAV 路径；未写 ``{wav}`` 时自动在末尾追加路径。
+    不使用 shell 解释执行，避免文件名注入。输出支持纯文本或含 text 字段的 JSON。
+    取消时立即 terminate 子进程。
+    """
+    wav = Path(wav_path)
+    if not wav.is_file():
+        raise ASRFailure(f"本地识别找不到音频文件：{wav.name}", kind="local_missing", retryable=False)
+    try:
+        args = _parse_command_tokens(command, wav)
+    except ValueError as exc:
+        raise ASRFailure(f"本地 ASR 命令格式错误：{exc}", kind="local_command", retryable=False) from None
+    exe_name = Path(args[0]).name
+    if not Path(args[0]).is_file() and shutil.which(args[0]) is None:
+        raise ASRFailure(f"找不到本地 ASR 可执行程序：{exe_name}", kind="local_command", retryable=False)
+
+    started = time.perf_counter()
+    _log.info("local asr start: exe=%s wav=%s duration_ms=%d", exe_name, wav.name, _wav_duration_ms(wav))
+    flags = 0x08000000 if os.name == "nt" else 0  # CREATE_NO_WINDOW
+    try:
+        proc = subprocess.Popen(
+            args, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            creationflags=flags,
+        )
+    except OSError as exc:
+        raise ASRFailure(f"启动本地 ASR 失败：{redact_text(str(exc), limit=200)}", kind="local_command", retryable=False) from None
+
+    timed_out = False
+    cancelled = False
+    while True:
+        try:
+            stdout, stderr = proc.communicate(timeout=0.5)
+            break
+        except subprocess.TimeoutExpired:
+            if cancel_event is not None and getattr(cancel_event, "is_set", lambda: False)():
+                cancelled = True
+                break
+            if time.perf_counter() - started > timeout:
+                timed_out = True
+                break
+
+    if cancelled or timed_out:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+        try:
+            proc.wait(timeout=3)
+        except Exception:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if cancelled:
+            _log.info("local asr cancelled")
+            raise ASRFailure("本地离线识别已取消", kind="cancelled", retryable=False) from None
+        _log.warning("local asr timed out after %.0fs", timeout)
+        raise ASRFailure(f"本地离线识别超过 {int(timeout)} 秒超时上限", kind="local_timeout", retryable=False) from None
+
+    elapsed_ms = round((time.perf_counter() - started) * 1000)
+    if proc.returncode != 0:
+        err_lines = [ln for ln in (stderr or b"").decode("utf-8", "replace").splitlines() if ln.strip()]
+        detail = redact_text(err_lines[-1] if err_lines else f"exit={proc.returncode}", limit=220)
+        _log.warning("local asr failed: returncode=%s detail=%s", proc.returncode, detail)
+        raise ASRFailure(f"本地离线识别命令执行失败（{detail}）", kind="local_error", retryable=False)
+
+    text = _parse_local_asr_output(stdout or b"")
+    dur_ms = _wav_duration_ms(wav)
+    _log.info("local asr done: chars=%d duration_ms=%d elapsed_ms=%d", len(text), dur_ms, elapsed_ms)
+    return ASRResult(
+        text=text,
+        duration_ms=dur_ms,
+        request_id=f"local-{uuid.uuid4().hex[:12]}",
+        http_status=0,
         elapsed_ms=elapsed_ms,
     )

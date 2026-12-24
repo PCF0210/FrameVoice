@@ -1,6 +1,6 @@
 """帧语 · FrameVoice 视频字幕助手。"""
 
-__version__ = "0.1.0.dev0"
+__version__ = "0.2.0"
 APP_NAME = "帧语"
 APP_NAME_EN = "FrameVoice"
 APP_DISPLAY_NAME = f"{APP_NAME} · 视频字幕助手"

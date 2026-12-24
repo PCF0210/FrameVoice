@@ -17,7 +17,14 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="构建帧语 Windows 单文件夹 EXE")
+    parser.add_argument("--skip-native-build", action="store_true", help="使用已编译的 .pyd，不再重复运行 build_native.py")
+    parser.add_argument("--no-clean", action="store_true", help="不清除 PyInstaller 全局缓存（沙箱 / 离线环境更安全）")
+    args = parser.parse_args(argv)
+
     from framevoice.core.media import resolve_tools
 
     try:
@@ -39,7 +46,7 @@ def main() -> int:
 
     # 尽量构建 C++ 波形加速扩展；缺少 MSVC 时应用仍会自动回退到 NumPy / Python。
     native_builder = ROOT / "tools" / "build_native.py"
-    if native_builder.is_file():
+    if not args.skip_native_build and native_builder.is_file():
         native = subprocess.run([sys.executable, str(native_builder)], timeout=120)
         if native.returncode != 0:
             print("提示：原生扩展未能构建，打包将使用 NumPy / Python 回退。")
@@ -49,11 +56,14 @@ def main() -> int:
     distpath = ROOT / "dist"
     for target in (workpath, distpath / "帧语"):
         if target.exists():
-            shutil.rmtree(target)
+            try:
+                shutil.rmtree(target)
+            except (OSError, SystemExit):
+                pass
     distpath.mkdir(parents=True, exist_ok=True)
     cmd = [
         sys.executable, "-m", "PyInstaller",
-        "--noconfirm", "--clean", "--windowed",
+        "--noconfirm", "--windowed",
         "--name", "帧语",
         "--icon", str(ROOT / "assets" / "app.ico"),
         "--add-data", f"{ROOT / 'assets'};assets",
@@ -66,6 +76,8 @@ def main() -> int:
         "--specpath", str(build_root),
         str(ROOT / "run_app.py"),
     ]
+    if not args.no_clean:
+        cmd.insert(5, "--clean")
     print("运行 PyInstaller：", " ".join(cmd[:8]), "...")
     proc = subprocess.run(cmd, cwd=str(ROOT))
     if proc.returncode != 0:

@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import shutil
 import tempfile
@@ -31,7 +32,7 @@ from .acoustic import (
     load_acoustic_cache,
     save_acoustic_cache,
 )
-from .asr import ASRFailure, request_asr
+from .asr import ASRFailure, request_asr, request_local_asr
 from .checkpoints import (
     ArtifactRow,
     CheckpointError,
@@ -56,6 +57,8 @@ from .media import (
 )
 from .subtitles import Cue, build_plain_text, build_srt
 from .timeline import TimelineError, get_aligner, polish_cues
+
+_log = logging.getLogger("framevoice.core.pipeline")
 
 PLAN_VERSION = "media-plan-v1"
 DEFAULT_ALIGNER = "silence_aware"
@@ -106,6 +109,11 @@ class JobRequest:
     concurrency: int = constants.DEFAULT_CONCURRENCY
     noise_db: float = -35.0
     min_silence_s: float = 0.28
+    # ASR 供应商配置：默认 http（DeepSeek 严格格式）；OpenAI 兼容接口通过 asr_model 或环境变量开启；
+    # asr_backend="command" 时使用本地命令行工具离线识别（asr_command 含 {wav} 占位符）。
+    asr_backend: str = "http"
+    asr_model: str = ""
+    asr_command: str = ""
 
 
 @dataclass(frozen=True)
@@ -377,6 +385,9 @@ class TranscriptionPipeline:
             "noise_db": float(request.noise_db),
             "min_silence_s": float(request.min_silence_s),
             "concurrency": int(request.concurrency),
+            "asr_backend": str(request.asr_backend or "http"),
+            "asr_model": str(request.asr_model or ""),
+            "asr_command": str(request.asr_command or ""),
         }
         job = JobRow(
             id=job_id, source_path=str(source), source_size=source.stat().st_size,
@@ -411,6 +422,10 @@ class TranscriptionPipeline:
             self.repo.create_job(job, chunk_rows, artifacts)
         except CheckpointError as exc:
             raise PipelineError(f"无法写入任务检查点：{exc}") from exc
+        _log.info(
+            "job prepared: id=%s chunks=%d duration_ms=%d pauses=%d aligner=%s",
+            job_id[:8], len(chunks), int(info.duration_ms), len(pauses), aligner.name,
+        )
         self._emit(on_event, PipelineEvent("queued", f"已规划 {len(chunks)} 个识别片段", 0, len(chunks), 0.1))
         return job_id
 
@@ -424,12 +439,13 @@ class TranscriptionPipeline:
         cancel_event: threading.Event | None = None,
     ) -> PipelineOutcome:
         """继续一个任务：只发送 pending 片段；不确定片段必须另行确认。"""
-        if not (api_key or "").strip():
-            raise PipelineError("尚未配置 DeepSeek API Key。")
         cancel = cancel_event or threading.Event()
         job = self.repo.get_job(job_id)
         if job is None:
             raise PipelineError("任务不存在或已完成。")
+        backend = self._job_asr_backend(job)
+        if backend != "command" and not (api_key or "").strip() and not self._job_allow_no_key(job):
+            raise PipelineError("尚未配置 DeepSeek API Key。")
 
         # 源文件指纹 / 版本失效保护
         try:
@@ -467,6 +483,10 @@ class TranscriptionPipeline:
             self.repo.set_job_state(job_id, "paused", pause_reason="user_cancelled")
             return self._outcome(job_id, "paused")
 
+        _log.info(
+            "job process start: id=%s chunks=%d done=%d status=%s",
+            job_id[:8], len(chunks), sum(1 for c in chunks if c.status == "done"), job.status,
+        )
         self.repo.set_job_state(job_id, "running", pause_reason="", error="")
         if all(c.status == "done" for c in chunks):
             return self._finalize(job, chunks, on_event=on_event, cancel=cancel)
@@ -596,7 +616,33 @@ class TranscriptionPipeline:
             delay += random.uniform(0.0, min(0.3, delay * 0.25))
         return min(60.0, delay)
 
+    @staticmethod
+    def _job_asr_backend(job: JobRow) -> str:
+        cfg = job.config or {}
+        return str(cfg.get("asr_backend") or os.environ.get("FRAMEVOICE_ASR_BACKEND") or "http").strip().lower()
+
+    @staticmethod
+    def _job_allow_no_key(job: JobRow) -> bool:
+        return os.environ.get("FRAMEVOICE_ASR_ALLOW_NO_KEY", "").strip() == "1"
+
     def _transcribe_one(
+        self,
+        job: JobRow,
+        chunk_row: ChunkRow,
+        api_key: str,
+        endpoint: str | None,
+        cancel_event: threading.Event,
+        workdir: Path,
+    ) -> None:
+        try:
+            self._transcribe_one_impl(job, chunk_row, api_key, endpoint, cancel_event, workdir)
+        finally:
+            try:
+                (workdir / f"chunk_{int(chunk_row.idx) + 1:04d}.wav").unlink(missing_ok=True)
+            except (Exception, SystemExit):
+                pass
+
+    def _transcribe_one_impl(
         self,
         job: JobRow,
         chunk_row: ChunkRow,
@@ -610,28 +656,30 @@ class TranscriptionPipeline:
         idx = chunk_row.idx
         wav_path = workdir / f"chunk_{idx + 1:04d}.wav"
         try:
-            try:
-                extracted = extract_chunk_wav(
-                    job.source_path, Chunk(idx, chunk_row.start_ms, chunk_row.end_ms),
-                    wav_path, self.tools, total_duration_ms=job.audio_duration_ms,
-                    cancel_event=cancel_event,
-                )
-            except MediaCancelled as exc:
-                raise _ChunkCancelled() from exc
-            except MediaError as exc:
-                raise _ChunkFailed(f"第 {idx + 1} 段音频处理失败：{exc}") from exc
+            extracted = extract_chunk_wav(
+                job.source_path, Chunk(idx, chunk_row.start_ms, chunk_row.end_ms),
+                wav_path, self.tools, total_duration_ms=job.audio_duration_ms,
+                cancel_event=cancel_event,
+            )
+        except MediaCancelled as exc:
+            raise _ChunkCancelled() from exc
+        except MediaError as exc:
+            raise _ChunkFailed(f"第 {idx + 1} 段音频处理失败：{exc}") from exc
+        if cancel_event.is_set():
+            raise _ChunkCancelled()
+
+        cfg = job.config or {}
+        backend = self._job_asr_backend(job)
+        model_name = str(cfg.get("asr_model") or os.environ.get("FRAMEVOICE_ASR_MODEL") or "").strip()
+        openai_compat = os.environ.get("FRAMEVOICE_ASR_OPENAI_COMPAT", "").strip() == "1" or bool(model_name)
+        api_key_required = not self._job_allow_no_key(job)
+        command_tpl = str(cfg.get("asr_command") or os.environ.get("FRAMEVOICE_LOCAL_ASR_COMMAND") or "").strip()
+        wav_bytes = b""
+        if backend != "command":
             try:
                 wav_bytes = wav_path.read_bytes()
             except OSError as exc:
                 raise _ChunkFailed(f"第 {idx + 1} 段音频读取失败：{exc}") from exc
-        finally:
-            try:
-                wav_path.unlink(missing_ok=True)
-            except (Exception, SystemExit):
-                # 临时音频清理失败不影响后续 ASR 请求（残留由 workdir 清理或下次启动处理）。
-                pass
-        if cancel_event.is_set():
-            raise _ChunkCancelled()
 
         attempts_done = 0
         while True:
@@ -640,12 +688,33 @@ class TranscriptionPipeline:
                 raise _ChunkCancelled()
             attempt_id = self.repo.mark_chunk_in_flight(job.id, idx)
             try:
-                result = request_asr(
-                    wav_bytes, api_key=api_key, endpoint=endpoint,
-                    filename=f"chunk_{idx + 1:04d}.wav", timeout=120.0,
-                )
+                if backend == "command":
+                    result = request_local_asr(
+                        wav_path, command_tpl, timeout=600.0, cancel_event=cancel_event,
+                    )
+                else:
+                    result = request_asr(
+                        wav_bytes, api_key=api_key, endpoint=endpoint,
+                        filename=f"chunk_{idx + 1:04d}.wav", timeout=120.0,
+                        model=model_name or None, allow_openai_shape=openai_compat,
+                        fallback_duration_ms=int(extracted.wav.duration_ms),
+                        api_key_required=api_key_required, cancel_event=cancel_event,
+                    )
             except ASRFailure as exc:
+                if exc.kind == "cancelled" or cancel_event.is_set():
+                    try:
+                        self.repo.mark_attempt_definite_failure(
+                            job.id, idx, attempt_id, http_status=None,
+                            error_kind="cancelled", error_message="cancelled",
+                        )
+                    except Exception:
+                        pass
+                    raise _ChunkCancelled() from None
                 if exc.uncertain:
+                    _log.warning(
+                        "chunk uncertain: id=%s idx=%d attempt=%d kind=%s status=%s",
+                        job.id[:8], idx, attempts_done, exc.kind, exc.status,
+                    )
                     self.repo.mark_chunk_uncertain(
                         job.id, idx, attempt_id, http_status=exc.status,
                         error_kind=exc.kind, error_message=str(exc),
@@ -657,6 +726,10 @@ class TranscriptionPipeline:
                         error_kind=exc.kind, error_message=str(exc),
                     )
                     delay = self._retry_delay(attempts_done, exc.retry_after_s)
+                    _log.info(
+                        "chunk retry scheduled: id=%s idx=%d attempt=%d kind=%s status=%s delay_s=%.2f",
+                        job.id[:8], idx, attempts_done, exc.kind, exc.status, delay,
+                    )
                     if self._sleep_with_cancel(delay, cancel_event):
                         raise _ChunkCancelled()
                     continue
@@ -904,6 +977,12 @@ class TranscriptionPipeline:
         job = self.repo.get_job(job_id)
         if job is None:
             return PipelineOutcome(job_id=job_id, status=status)
+        if status == "done":
+            _log.info("job outcome done: id=%s cues=%d", job_id[:8], cue_count)
+        elif status in {"failed", "needs_confirmation"}:
+            _log.warning("job outcome %s: id=%s error=%s", status, job_id[:8], redact_text(error, limit=300))
+        else:
+            _log.info("job outcome %s: id=%s", status, job_id[:8])
         chunks = self.repo.load_chunks(job_id)
         artifacts = self.repo.load_artifacts(job_id)
         srt = next((a for a in artifacts if a.kind == "srt"), None)

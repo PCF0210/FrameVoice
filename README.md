@@ -61,21 +61,31 @@
 
 ### 环境要求
 
-- Windows 10 / 11 x64；开发环境为 Python 3.12，项目要求 Python 3.10+。
+- Windows 10 / 11 x64；开发环境为 Python 3.12，项目要求 Python 3.11+（CI 与 `requirements.lock` 覆盖 Python 3.11–3.13）。
 - `FFmpeg` 与 `FFprobe` 位于 `PATH`，或通过 `FRAMEVOICE_FFMPEG` / `FRAMEVOICE_FFPROBE` 指定。
 - 硬字幕烧录需要 FFmpeg 包含 `ass`（libass）滤镜和 `libx264` 编码器。
 - C++ 原生加速（可选，推荐）：需要 Visual Studio Build Tools 的 MSVC x64 C++ 工具链（含 `vcvars64.bat`），再用 `python tools/build_native.py` 编译；未安装或未编译时会自动回退到 NumPy / 纯 Python，不影响程序运行。
 
 ### 安装与启动
 
+**方式 A：直接运行打包好的 EXE（推荐普通用户）**
+
+- 本机源码目录已生成可直接运行的 EXE：`dist/帧语/帧语.exe`（当前版本 `0.2.0`，未签名）；同目录另有 `dist/FrameVoice-0.2.0-win-x64.zip` 与 `dist/SHA256SUMS.txt` 供分发与校验。
+- GitHub Actions 在每次 `main` 推送后也会自动构建 Windows EXE（Actions → `Windows CI & Release` → Artifacts 下载 `FrameVoice-win-x64-package`）。打 `v*` 标签（如 `git tag v0.2.0 && git push origin v0.2.0`）会自动发布带 zip 与 SHA-256 清单的 GitHub Release。
+- 说明：Windows 对未配置 CA 签名证书的 EXE 会显示 SmartScreen 提示；在仓库 Secrets 配置 `CODESIGN_PFX_BASE64` 和 `CODESIGN_PFX_PASSWORD` 后，CI 会自动用 `signtool` 签名并校验时间戳。
+
+**方式 B：源码运行**
+
 ```powershell
 python -m venv .venv
 .venv\Scripts\activate
-python -m pip install -r requirements.txt
+# 精确锁定版本（可复现）：pip install -r requirements.lock；开发范围约束则装 requirements.txt
+python -m pip install -r requirements.lock
+python tools/build_native.py   # 可选：编译 C++ 原生扩展，未装 MSVC 会自动回退
 python -m framevoice
 ```
 
-也可以直接双击 `启动字幕助手.bat`：脚本优先使用项目中的 `.venv`，首次运行会自动安装界面依赖，并把用户数据目录指向项目内的 `.userdata`。
+依赖锁定文件 `requirements.lock` 锁定了 `PySide6 / PySide6-Essentials / PySide6-Addons / shiboken6 / numpy` 的精确版本；`requirements.txt` 保留版本范围供开发使用。也可以直接双击 `启动字幕助手.bat`。
 
 ### 配置 API Key
 
@@ -198,6 +208,22 @@ DeepSeek ASR 返回整段文字而没有词级时间戳，因此帧语生成的�
 
 模型列表、接口细节、价格与账单以 [DeepSeek 首次调用 API](https://api-docs.deepseek.com/zh-cn/) 和官方文档为准。界面金额按配置的刊例价估算，不代表最终账单。
 
+### 替代供应商与本地离线识别
+
+默认仍是 DeepSeek ASR；同时支持另外两种路径（默认参数完全不变）：
+
+1. **OpenAI 兼容的 HTTP 识别接口**（如本地/私有部署的 Speaches、faster-whisper-server 等 `/v1/audio/transcriptions` 兼容服务）：
+   - 通过 `FRAMEVOICE_ASR_ENDPOINT` 指定接口地址，设置 `FRAMEVOICE_ASR_OPENAI_COMPAT=1`（或设置 `FRAMEVOICE_ASR_MODEL`）开启兼容模式：请求附带 `model` 字段，响应允许只含 `{"text": "..."}`（`duration_ms` 用本地 WAV 时长回退，`request_id` 自动生成）。
+   - 本地服务无需密钥时设置 `FRAMEVOICE_ASR_ALLOW_NO_KEY=1`，将省略 `Authorization` 头并跳过界面 API Key 检查。
+   - 代码入口：`request_asr(..., model=..., allow_openai_shape=True, api_key_required=False)`。
+2. **本地离线命令行识别（完全离线、不上传任何数据）**：
+   - 设置 `FRAMEVOICE_ASR_BACKEND=command` 和 `FRAMEVOICE_LOCAL_ASR_COMMAND`（命令模板中 `{wav}` 会被替换为分段 WAV 路径；不写 `{wav}` 时自动追加到末尾）。
+   - 也可在 `JobRequest(asr_backend="command", asr_command=...)` 中传入并随任务检查点持久化。示例（需自行安装 whisper.cpp 或 faster-whisper CLI 并准备模型文件）：
+     `set FRAMEVOICE_ASR_BACKEND=command`
+     `set FRAMEVOICE_LOCAL_ASR_COMMAND=whisper-cli.exe -m ggml-small.bin -f "{wav}"`
+   - 命令输出支持纯文本或含 `text` 字段的 JSON / segments 列表；不使用 shell 执行、不存在命令注入；取消时立即终止子进程；此模式下不需要 API Key。
+   - 本地离线识别得到的是片段纯文本（无词级时间戳），时间轴仍由帧语的对齐器计算；本地命令也可自行封装成输出文本的其他离线模型。
+
 ### 失败、重试与断点续传
 
 - **自动有限重试**：明确未受理的网络错误、HTTP 408 / 429 / 503，最多 4 次尝试并尊重 `Retry-After`。
@@ -231,11 +257,20 @@ C++ 原生扩展 → NumPy 向量化 → 纯 Python
 
 三种实现通过一致性测试保证相同结果。`framevoice_native` 导出 `native_version()` 与 `native_abi()`；Python 加载时校验版本和 `sys.hexversion`，缺失、旧版或 ABI 不匹配时自动使用回退实现。
 
-Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/windows-native.yml)，在 Python 3.11 / 3.12 / 3.13 下自动：
+Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/windows-native.yml)，**对推送到 `main`、PR、打 `v*` 标签均触发（不再设 `paths` 过滤，Python 业务代码改动同样触发）**：
 
-1. 使用 MSVC 编译原生扩展；
-2. 运行 `tools/verify_native.py` 校验 `.pyd` 后缀、ABI、版本、`SearchIndex` 和 `WaveformBuilder`；
-3. 上传各 Python 版本的 `.pyd` 与包含 SHA-256 的 `native-artifact.json`。
+1. **`native-and-tests`**（Python 3.11 / 3.12 / 3.13 矩阵）：MSVC 编译原生扩展 → `tools/verify_native.py` 校验 ABI → 按 `requirements.lock` 安装锁定依赖 → **运行完整 `pytest` 测试套件** → 上传 Python 3.12 的 `.pyd` 产物。
+2. **`package-exe`**（依赖测试全过）：安装锁定依赖与固定版本 PyInstaller（`6.11.1`）→ 编译原生扩展并调用 `tools/build_exe.py --skip-native-build` 打包（内置 FFmpeg、FFprobe、图标与 `silero_vad.bin`）→ 可选 `signtool` 代码签名 → 运行 EXE `--self-check` 全部通过后打包 zip、生成 `SHA256SUMS.txt` 并上传为构建产物。
+3. **`release`**（仅当推送 `v*` 标签时）：把 EXE zip 与 `SHA256SUMS.txt` 自动发布到 GitHub Release。
+
+### 运行日志与崩溃报告
+
+除未捕获异常的崩溃报告 `logs/error-YYYYMMDD-HHMMSS.log` 外，应用现在内置结构化运行日志（`framevoice/common/logging_setup.py`）：
+
+- 文件位置：默认 `<用户数据目录>/logs/framevoice.log`（`RotatingFileHandler` 单文件 2 MB、保留 3 个备份，最多约 8 MB，自动滚动不无限膨胀）。
+- 覆盖内容：应用启动/退出、任务规划与分片数、识别开始/恢复、分片安全重试延迟、不确定与失败原因分类、最终字幕条数、翻译批次/重试/取消、烧录编码参数/耗时/结果、本地离线识别子进程退出与耗时等。
+- 隐私保护：所有日志行经过脱敏格式化器（屏蔽密钥形态、截断超长行），**不记录 API Key、不记录字幕正文原文**；线程内未捕获异常也会写入日志。
+- 环境变量控制：`FRAMEVOICE_LOG_LEVEL`（默认 `INFO`，可设 `DEBUG` 排障）、`FRAMEVOICE_LOG_DIR`（自定义目录）、`FRAMEVOICE_DISABLE_LOG=1`（关闭文件日志）、`FRAMEVOICE_LOG_CONSOLE=1`（额外输出 stderr）。日志目录不可写时自动降级为空操作，绝不影响功能。
 
 ### 编辑器性能设计
 
@@ -258,7 +293,7 @@ Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/win
   - 默认模型：`deepseek-flash`（当前对应 DeepSeek-V4.1-Flash-1214）
   - 可选模型：`deepseek-v4-pro`；翻译弹窗中可直接切换
   - 可通过 `FRAMEVOICE_TRANSLATION_ENDPOINT` 和 `FRAMEVOICE_TRANSLATION_MODEL` 覆盖地址与模型。
-- 翻译请求消耗 API 额度；失败后不会自动重试，避免在结果不确定时重复计费。
+- 翻译请求消耗 API 额度：高层 `translate_cues` 默认最多 **2 次安全自动重试**（指数退避），但**只对确定未产生结果的 HTTP 429（限流，尊重 `Retry-After`）、HTTP 503（繁忙）和连接未建立**错误重试；超时、HTTP 500/502/504 结果不确定、HTTP 400/401 明确拒绝或响应校验失败一律不自动重发。单次 `request_translations` 默认仍为单次尝试（可用 `max_retries` 参数控制）。
 
 ### API Key 与本地文件
 
@@ -276,7 +311,13 @@ Windows CI 位于 [`.github/workflows/windows-native.yml`](.github/workflows/win
 | `DEEPSEEK_API_KEY` | 覆盖本机保存的 API Key |
 | `FRAMEVOICE_DATA_DIR` | 指定本机用户数据目录 |
 | `FRAMEVOICE_FFMPEG` / `FRAMEVOICE_FFPROBE` | 指定 FFmpeg / FFprobe 路径 |
-| `FRAMEVOICE_ASR_ENDPOINT` | 覆盖 ASR 地址，主要用于本地测试或代理 |
+| `FRAMEVOICE_ASR_ENDPOINT` | 覆盖 ASR 地址，主要用于本地测试、代理或 OpenAI 兼容服务 |
+| `FRAMEVOICE_ASR_OPENAI_COMPAT` | 设为 `1` 时启用 OpenAI `/v1/audio/transcriptions` 兼容响应解析 |
+| `FRAMEVOICE_ASR_MODEL` | 指定 HTTP ASR 的模型字段（设置后自动开启兼容响应解析并随 multipart 上传） |
+| `FRAMEVOICE_ASR_ALLOW_NO_KEY` | 设为 `1` 时允许免密 ASR（用于本地服务，省略 `Authorization` 头） |
+| `FRAMEVOICE_ASR_BACKEND` | `http`（默认）或 `command`（本地命令行离线识别） |
+| `FRAMEVOICE_LOCAL_ASR_COMMAND` | 本地离线识别命令模板（`{wav}` 为分段音频路径占位符） |
+| `FRAMEVOICE_LOG_LEVEL` / `FRAMEVOICE_LOG_DIR` / `FRAMEVOICE_DISABLE_LOG` | 运行日志级别 / 目录 / 关闭开关 |
 | `FRAMEVOICE_TRANSLATION_ENDPOINT` | 覆盖 OpenAI 兼容翻译接口的完整请求地址 |
 | `FRAMEVOICE_TRANSLATION_MODEL` | 覆盖翻译模型名称 |
 
@@ -299,7 +340,7 @@ python -m pytest
 | --- | --- |
 | `python tools/build_native.py` | 使用本机 MSVC Build Tools 编译原生扩展 |
 | `python tools/verify_native.py` | 校验产物版本、ABI、导出接口并生成 SHA-256 元数据 |
-| `python tools/build_exe.py` | 使用 PyInstaller 构建 Windows 单文件夹 EXE |
+| `python tools/build_exe.py` | 使用 PyInstaller 构建 Windows 单文件夹 EXE（支持 `--skip-native-build`、`--no-clean`） |
 | `python tools/evaluate_timeline.py` | 根据参考 JSON 评估字幕时间轴误差 |
 | `python tools/evaluate_tts_acoustic.py` | 真实 TTS 发音 + BGM/噪声/回声声学基准；`--external-dir` 评测外部人工标注目录 |
 | `python tools/export_silero_weights.py` | 从官方 `silero_vad.onnx` 重新导出 `silero_vad.bin` 权重（`tools/silero_reference.py` 为 numpy 参考校验） |
@@ -322,7 +363,7 @@ FrameVoice/
 │  │  ├─ recent_projects.py        最近项目存储
 │  │  └─ security.py               DPAPI 与日志脱敏
 │  ├─ core/
-│  │  ├─ asr.py                    DeepSeek ASR 请求与失败分类
+│  │  ├─ asr.py                    ASR 请求（DeepSeek / OpenAI 兼容 / 本地命令后端）与失败分类
 │  │  ├─ media.py                  FFmpeg 探测、静音、分片、WAV、波形缓存
 │  │  ├─ subtitles.py              分句、换行、SRT / TXT
 │  │  ├─ subtitle_formats.py       多格式导入导出与 ASS 模板
@@ -339,8 +380,12 @@ FrameVoice/
 │  │  └─ pipeline.py               识别流水线、并发、重试、原子落盘
 │  ├─ native/                      原生扩展加载与版本约定
 │  └─ ui/
-│     ├─ main_window.py            主窗口与任务队列
-│     ├─ subtitle_editor.py        分区式编辑台、实时预览、时间轴
+│     ├─ main_window.py            主窗口、任务队列与交互逻辑（PipelineWorker 等在 main_components.py）
+│     ├─ subtitle_editor.py        编辑台核心逻辑与工具动作（组合各编辑子模块）
+│     ├─ editor_layout.py          编辑台分区布局 Mixin
+│     ├─ editor_preview.py         视频实时字幕预览叠加层
+│     ├─ editor_timeline.py        波形时间轴组件与后台波形加载
+│     ├─ editor_dialogs.py         查找替换与导出选项对话框
 │     ├─ async_task.py             后台线程与进度 / 取消 / 缓存信号
 │     ├─ subtitle_table.py         虚拟化表格模型
 │     ├─ subtitle_tools_dialog.py  烧录 / 翻译选项
@@ -349,7 +394,7 @@ FrameVoice/
 ├─ native/                         C++ 扩展分模块源码
 ├─ tests/                          自动化测试与本地假接口
 ├─ tools/                          构建、校验、评测与烟测
-├─ .github/workflows/              Windows 原生扩展 CI
+├─ .github/workflows/              Windows CI（原生编译 + 全量 pytest + EXE 打包 + 自检/SHA256 + 标签发布）
 ├─ assets/                         应用图标与第三方许可证
 ├─ docs/                           界面预览与时间轴参考模板
 └─ LICENSE / NOTICE / README.md
@@ -357,14 +402,13 @@ FrameVoice/
 
 ## 已知限制
 
-- ASR 时间轴与逐词对齐都是近似结果，不提供声学强制对齐精度、卡拉 OK 逐字高亮或逐词置信度。
-- 翻译质量取决于配置的模型与接口；失败不会自动重发，需要用户确认后再试。
-- 取消翻译不会中断已经发出的单个 HTTP 请求，而是等待其返回并缓存结果后停止后续批次。
-- 硬字幕烧录固定重新编码为 H.264 / AAC，需要 FFmpeg 带 libass 与 libx264；不保留原视频编码，不支持逐条动画样式。
-- 不能擦除或修改源视频中原有的硬字幕；烧录只叠加当前字幕工程并导出新文件。
-- 视频预览依赖 QtMultimedia 与系统媒体后端；无法预览的容器或编码仍可使用编辑器和时间轴。
-- 识别与翻译需要网络及有效 API 额度；真实素材、噪声、口音和标点会直接影响最终结果，应在发布前抽样复核。
-- 本仓库提供源码与文档，不附带已签名的商业发布包；请按目标环境自行构建和验证 EXE。
+- **对齐仍是近似结果**：字幕时间轴与逐词对齐基于声学停顿、音节核、起音与神经 VAD 启发式估计，不等同于强制对齐（CTC/声学模型词边界），不提供卡拉 OK 逐字高亮或逐词置信度；跨分片接缝与阅读速度后处理只保证显示节奏，不改善发音定位精度。
+- **翻译重试与取消边界**：`translate_cues` 只对 429 / 503 / 连接未建立自动重试；超时与 HTTP 500/502/504 因可能已计费而仍不自动重发，需人工确认。传入 `cancel_event` 后，等待响应和读取响应期间通常可在约 50ms 内中断调用方并关闭已建立的连接，但若服务端已开始处理，已发出的单次请求在服务端侧仍可能已计费；已完成批次仍写入缓存。
+- **硬字幕烧录**：默认重新编码为 H.264（libx264）/ AAC，需要 FFmpeg 带 libass 与 libx264；可通过 `burn_subtitles(..., video_codec=..., preset=..., crf=..., audio_codec=..., copy_audio=True)` 调整编码参数或直接复制音轨，但**烧录字幕画面必须重编码视频流**，不支持逐条动画样式。
+- **不能擦除源视频原有硬字幕**：烧录只叠加当前字幕工程并导出新文件，无法移除已经烧进画面的旧字幕。
+- **视频预览与本地离线识别**：预览依赖 QtMultimedia 与系统媒体后端；本地 `command` 离线识别依赖外部命令行工具及其模型文件（仓库不内置大型 ASR 模型），识别速度和质量取决于所选本地工具。
+- **识别与翻译质量**：真实素材、噪声、口音和标点会直接影响结果，应在发布前抽样复核；纯 HTTP 模式默认 DeepSeek，断网且无本地后端时无法完成识别。
+- **代码签名**：CI 与本地构建默认产出未签名 EXE（Windows SmartScreen 可能提示）；只有配置代码签名证书 Secrets 后 CI 才会自动签名，发布前请自行验证。
 
 ## English Overview
 

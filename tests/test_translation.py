@@ -186,6 +186,7 @@ def test_translation_cancel_and_failure_keep_completed_batches_cached(asr_server
         translate_cues(
             [Cue(0, 1000, "alpha"), Cue(1000, 2000, "beta")], target_language="en",
             api_key=secret, batch_size=1, endpoint=asr_server["url"], model="partial-model", cache=cache2,
+            max_retries=0,
         )
     assert len(cache2) == 1
     asr_server["requests"].clear()
@@ -198,3 +199,67 @@ def test_translation_cancel_and_failure_keep_completed_batches_cached(asr_server
     assert len(asr_server["requests"]) == 1
     payload = json.loads(asr_server["requests"][0]["body"].decode("utf-8"))
     assert [item["text"] for item in json.loads(payload["messages"][1]["content"])] == ["beta"]
+
+
+def test_translation_auto_retry_recovers_503_and_429_and_skips_401(asr_server):
+    secret = "sk-retry-test-key-123456"
+    # 1) 第一次 503 后恢复成功（translate_cues 默认 max_retries=2）
+    calls = {"n": 0}
+
+    def once_503(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 503, {"error": {"message": "busy"}}, {}
+        return _reply_translations(req)
+
+    asr_server["handler"] = once_503
+    cues = [Cue(0, 1000, "hello world")]
+    out = translate_cues(cues, target_language="en", api_key=secret, endpoint=asr_server["url"], retry_base_delay=0)
+    assert out[0].text == "[EN] hello world"
+    assert len(asr_server["requests"]) == 2
+
+    # 2) 429 + Retry-After=0 自动重试成功
+    asr_server["requests"].clear()
+    calls["n"] = 0
+
+    def once_429(req):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 429, {"error": {"message": "rate limit"}}, {"Retry-After": "0"}
+        return _reply_translations(req)
+
+    asr_server["handler"] = once_429
+    out = translate_cues(cues, target_language="en", api_key=secret, endpoint=asr_server["url"])
+    assert out[0].text == "[EN] hello world"
+    assert len(asr_server["requests"]) == 2
+
+    # 3) 401 / 400 属确定拒绝，绝不自动重发
+    for code in (401, 400):
+        asr_server["requests"].clear()
+        asr_server["handler"] = lambda req, c=code: (c, {"error": {"message": "nope"}}, {})
+        with pytest.raises(TranslationError):
+            translate_cues(cues, target_language="en", api_key=secret, endpoint=asr_server["url"])
+        assert len(asr_server["requests"]) == 1
+
+
+def test_translation_cancel_interrupts_inflight_http(asr_server):
+    import time
+
+    def slow(req):
+        time.sleep(2.0)
+        return _reply_translations(req)
+
+    asr_server["handler"] = slow
+    cancel = threading.Event()
+    timer = threading.Timer(0.15, cancel.set)
+    t0 = time.monotonic()
+    timer.start()
+    try:
+        with pytest.raises(TranslationCancelled):
+            translate_cues(
+                [Cue(0, 1000, "wait for me")], target_language="en", api_key="sk-test-key-abcdef",
+                endpoint=asr_server["url"], cancel_event=cancel, max_retries=0, timeout=10.0,
+            )
+    finally:
+        timer.cancel()
+    assert time.monotonic() - t0 < 1.2, "cancel should interrupt caller promptly, not wait for full HTTP response"
