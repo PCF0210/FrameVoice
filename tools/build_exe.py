@@ -33,7 +33,11 @@ def main(argv: list[str] | None = None) -> int:
         print("缺少 PyInstaller；请先在项目 .venv 中安装。", exc)
         return 2
     tools = resolve_tools()
-    for label, exe in (("ffmpeg", tools.ffmpeg), ("ffprobe", tools.ffprobe)):
+    # 解引用符号链接（例如 Chocolatey 的 chocolatey\bin\ffmpeg.exe 是指向 ..\lib\... 的相对链接），
+    # 否则 PyInstaller 会把相对链接原样打进 assets/bin，安装到非原目录后链接失效。
+    ffmpeg_real = str(Path(tools.ffmpeg).resolve())
+    ffprobe_real = str(Path(tools.ffprobe).resolve())
+    for label, exe in (("ffmpeg", ffmpeg_real), ("ffprobe", ffprobe_real)):
         if not Path(exe).is_file():
             print(f"找不到 {label}：{exe}")
             return 2
@@ -69,8 +73,8 @@ def main(argv: list[str] | None = None) -> int:
         "--add-data", f"{ROOT / 'assets'};assets",
         "--add-data", f"{ROOT / 'framevoice' / 'native' / 'silero_vad.bin'};framevoice/native",
         "--hidden-import", "framevoice.native.framevoice_native",
-        "--add-binary", f"{tools.ffmpeg};assets/bin",
-        "--add-binary", f"{tools.ffprobe};assets/bin",
+        "--add-binary", f"{ffmpeg_real};assets/bin",
+        "--add-binary", f"{ffprobe_real};assets/bin",
         "--distpath", str(distpath),
         "--workpath", str(workpath),
         "--specpath", str(build_root),
