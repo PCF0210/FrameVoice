@@ -13,6 +13,9 @@ permissions:
   contents: write
 
 env:
+  # Runner 默认控制台代码页可能是 cp1252，强制 Python UTF-8 避免打印中文路径/日志时 UnicodeEncodeError。
+  PYTHONUTF8: "1"
+  PYTHONIOENCODING: "utf-8"
   # 可选代码签名证书（仓库 Secrets 中配置 CODESIGN_PFX_BASE64 / CODESIGN_PFX_PASSWORD 后自动启用）。
   CODESIGN_PFX_BASE64: ${{ secrets.CODESIGN_PFX_BASE64 }}
   CODESIGN_PFX_PASSWORD: ${{ secrets.CODESIGN_PFX_PASSWORD }}

@@ -34,6 +34,14 @@ def find_vcvars() -> Path | None:
 
 
 def main() -> int:
+    # 非 UTF-8 控制台（如 GitHub Actions 默认 cp1252）下打印中文不应让已成功的编译报错。
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(errors="replace")
+            except Exception:
+                pass
     if os.name != "nt":
         print("原生扩展当前仅提供 Windows MSVC 构建。")
         return 2
